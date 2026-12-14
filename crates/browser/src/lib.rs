@@ -20,7 +20,9 @@ pub use bidi::{Bidi, Context, remote_value_to_json};
 pub use bidi_transport::{BidiTransport, session_transport};
 #[cfg(target_os = "linux")]
 pub use broker_sso::broker_sso;
-pub use browser::{Browser, RendererState, Status, Timeouts, tenant_start_url};
+pub use browser::{
+    Browser, RendererState, Status, TEAMS_MSAL_CACHE_EXPRESSION, Timeouts, tenant_start_url,
+};
 pub use config::{
     Config, ConfigInputs, DEFAULT_PORT, Engine, FIREFOX_PROFILE_NAME, PROFILE_NAME, Platform,
     flatpak_profile_folders, windows_path_to_wsl,
@@ -31,5 +33,5 @@ pub use launch::{
     firefox_arguments, own_port, own_port_with_fallbacks, user_agent,
 };
 pub use sign_in_choice::{InstalledBrowser, SignInBrowser, automatic_browser, installed_browsers};
-pub use targets::{APPS, App, LoginState, Mode, PERSONAL_APPS, Tab};
+pub use targets::{APPS, App, LoginState, Mode, PERSONAL_APPS, Tab, tabs_from_targets};
 pub use watchdog::{BrowserEvent, Watchdog, WatchdogConfig};

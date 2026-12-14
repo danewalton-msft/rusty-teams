@@ -30,6 +30,9 @@ const QUIT_GRACE: Duration = Duration::from_secs(5);
 /// MSAL cache (needed for consumer authz → SkypeToken). Cookie-only probes against /me
 /// return 401 even when the SPA shell is painted.
 const PERSONAL_READY_EXPRESSION: &str = "(async () => { const now = Date.now(); for (let i = 0; i < localStorage.length; i++) { const key = localStorage.key(i); let entry; try { entry = JSON.parse(localStorage.getItem(key)); } catch (error) { continue; } if (!entry || entry.credentialType !== 'AccessToken' || (entry.tokenType && entry.tokenType !== 'Bearer') || typeof entry.secret !== 'string' || !entry.secret || Number(entry.expiresOn) * 1000 <= now) continue; if (/auth\\.fl\\.teams\\.microsoft\\.com/i.test(entry.target || '')) return true; } return false; })()";
+/// True when the page's local storage has MSAL access and refresh token keys. Only the key
+/// names are read, never the tokens.
+pub const TEAMS_MSAL_CACHE_EXPRESSION: &str = "(() => { let access = false, refresh = false; for (let i = 0; i < localStorage.length; i++) { const key = localStorage.key(i) || ''; if (key.includes('accesstoken')) access = true; if (key.includes('refreshtoken')) refresh = true; } return access && refresh; })()";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
@@ -498,7 +501,7 @@ impl Browser {
         if tab.parked {
             return false;
         }
-        let expression = "(() => { let access = false, refresh = false; for (let i = 0; i < localStorage.length; i++) { const key = localStorage.key(i) || ''; if (key.includes('accesstoken')) access = true; if (key.includes('refreshtoken')) refresh = true; } return access && refresh; })()";
+        let expression = TEAMS_MSAL_CACHE_EXPRESSION;
         if let Some(bidi) = &self.inner.bidi {
             let evaluate = tokio::time::timeout(
                 self.inner.timeouts.probe,

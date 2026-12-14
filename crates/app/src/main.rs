@@ -74,6 +74,10 @@ struct Arguments {
     read_only: bool,
     database: Option<PathBuf>,
     endpoint: Option<String>,
+    /// `--park-tab`: park the Teams tab of the `--endpoint` browser when the session leaves it
+    /// alone, like the managed browser's.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    park_tab: bool,
     open_target: Option<OpenTarget>,
     switcher_query: Option<String>,
     composer_text: Option<String>,
@@ -132,6 +136,7 @@ fn parse_arguments(input: impl IntoIterator<Item = String>) -> Result<Arguments,
             }
             "--database" => arguments.database = input.next().map(PathBuf::from),
             "--endpoint" => arguments.endpoint = input.next(),
+            "--park-tab" => arguments.park_tab = true,
             "--open" => {
                 arguments.open_target = input
                     .next()
@@ -536,6 +541,7 @@ mod tests {
             "/tmp/cache.db",
             "--endpoint",
             "http://127.0.0.1:9222",
+            "--park-tab",
             "--open",
             "1",
             app_base::orgs::OPEN_CONVERSATION_FLAG,
@@ -545,6 +551,7 @@ mod tests {
         ];
         let arguments = parse(&input).expect("parsed");
         assert!(arguments.demo && arguments.read_only && arguments.autostart);
+        assert!(arguments.park_tab);
         assert_eq!(arguments.remote_command, Some(RemoteCommand::EchoCall));
         assert!(parse(&[]).is_ok());
     }

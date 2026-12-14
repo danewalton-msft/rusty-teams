@@ -11,18 +11,23 @@
 //!
 //! A tab on the MCAS proxy is never parked: a session policy that blocks downloads turns the
 //! park page into a blocked file download in the user's Downloads, and the tab stays on Teams.
-//! Every park attempt starts a new quiet period. A park that does not land on the park page
-//! within `PARK_SETTLE` counts as a failure, and after `MAX_PARK_FAILURES` without a park that
-//! landed in between, parking stops for the rest of the session. A wake or call during the
-//! attempt, a tab list we cannot read, a tab that went away, or a lost connection to the
-//! browser does not count, and does not reset the count either.
+//! A tab on another Teams host is not parked either: the park page would leave its MSAL cache
+//! on the other origin. Every park attempt starts a new quiet period. A park that does not land
+//! on the park page within `PARK_SETTLE` counts as a failure, and after `MAX_PARK_FAILURES`
+//! without a park that landed in between, parking stops for the rest of the session. A wake or
+//! call during the attempt, a tab list we cannot read, a tab that went away, or a lost
+//! connection to the browser does not count, and does not reset the count either.
+//!
+//! With `--endpoint` the app does not run the browser, so it parks only with `--park-tab`
+//! ([`endpoint_transport`]): that browser may be one the user looks at. There it also leaves a
+//! Teams tab alone while its window has the focus.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use session::Transport as _;
 
 const PARK_DELAY: Duration = Duration::from_secs(60);
@@ -30,6 +35,8 @@ const PARK_POLL: Duration = Duration::from_secs(15);
 /// How long the navigation to the park page may take before it counts as not landed.
 const PARK_SETTLE: Duration = Duration::from_secs(10);
 const PARK_CHECK: Duration = Duration::from_secs(1);
+/// How long the cache check in a `--endpoint` browser's Teams tab may take.
+const ENDPOINT_PROBE: Duration = Duration::from_secs(5);
 
 /// How long and how often `landed` looks at the tab, small in tests.
 #[derive(Clone, Copy)]
@@ -124,24 +131,142 @@ impl ParkClock {
     }
 }
 
-pub fn spawn(clock: Arc<ParkClock>, browser: browser::Browser, endpoint: &str) {
+/// The browser that holds the Teams tab, as the park loop sees it.
+pub trait ParkHost: Send + Sync + 'static {
+    /// The browser's tabs, `None` when the list could not be read.
+    fn read_tabs(&self) -> impl Future<Output = Option<Vec<browser::Tab>>> + Send;
+
+    /// The tab must stay as it is for now, however long the session left it alone.
+    fn keep_loaded(&self) -> bool;
+
+    /// True when Teams runs in the tab and signed in: not parked, not a login page.
+    fn ready_to_park(&self) -> impl Future<Output = bool> + Send;
+}
+
+impl ParkHost for browser::Browser {
+    async fn read_tabs(&self) -> Option<Vec<browser::Tab>> {
+        self.tabs().await.ok()
+    }
+
+    // the proxy can make the park page a blocked download, so dont park behind it
+    fn keep_loaded(&self) -> bool {
+        self.behind_mcas() || self.is_busy() || self.is_visible_managed()
+    }
+
+    // False for a parked tab, a login page and a Teams that has not signed in yet.
+    async fn ready_to_park(&self) -> bool {
+        self.teams_has_msal_cache().await
+    }
+}
+
+/// A browser at `--endpoint` that the app does not run.
+struct EndpointBrowser {
+    endpoint: String,
+    transport: session::CdpTransport,
+}
+
+impl ParkHost for EndpointBrowser {
+    async fn read_tabs(&self) -> Option<Vec<browser::Tab>> {
+        let targets = session::list_targets(&self.endpoint).await.ok()?;
+        Some(browser::tabs_from_targets(&targets))
+    }
+
+    fn keep_loaded(&self) -> bool {
+        false
+    }
+
+    async fn ready_to_park(&self) -> bool {
+        let Some(tabs) = self.read_tabs().await else {
+            return false;
+        };
+        if teams_tab(&tabs).is_none_or(|tab| tab.parked) {
+            return false;
+        }
+        let Ok(Some((control, _))) = self.transport.open(session::App::Teams, false).await else {
+            return false;
+        };
+        // someone working in the tab keeps it, the park page would take it away from them
+        let expression = format!(
+            "!document.hasFocus() && {}",
+            browser::TEAMS_MSAL_CACHE_EXPRESSION
+        );
+        matches!(
+            control.evaluate_within(&expression, ENDPOINT_PROBE).await,
+            Ok(Value::Bool(true))
+        )
+    }
+}
+
+/// The `--endpoint` transport with `--park-tab`: the session's opens, wakes and calls reach
+/// the park clock, like the managed browser's transport.
+struct ParkingTransport {
+    inner: session::CdpTransport,
+    park: Arc<ParkClock>,
+}
+
+impl session::Transport for ParkingTransport {
+    fn check(&self) -> session::BoxFuture<'_, session::Result<()>> {
+        self.inner.check()
+    }
+
+    fn open(
+        &self,
+        app: session::App,
+        with_events: bool,
+    ) -> session::BoxFuture<'_, session::Result<Option<session::OpenedTab>>> {
+        Box::pin(async move {
+            self.park.touch();
+            self.inner.open(app, with_events).await
+        })
+    }
+
+    fn wake(&self, app: session::App) -> session::BoxFuture<'_, session::Result<()>> {
+        Box::pin(async move {
+            self.park.touch();
+            self.inner.wake(app).await
+        })
+    }
+
+    fn diagnose(&self) -> session::BoxFuture<'_, session::Result<session::Diagnosis>> {
+        self.inner.diagnose()
+    }
+
+    fn hold(&self, app: session::App, held: bool) {
+        self.park.hold(held);
+        self.inner.hold(app, held)
+    }
+}
+
+/// The transport for a browser at `endpoint` that parks its Teams tab when the session leaves
+/// it alone (`--park-tab`).
+pub fn endpoint_transport(endpoint: &str) -> Arc<dyn session::Transport> {
+    let endpoint = endpoint.trim_end_matches('/');
+    let park = ParkClock::new();
+    let host = EndpointBrowser {
+        endpoint: endpoint.to_owned(),
+        transport: session::CdpTransport::new(endpoint),
+    };
+    log::info!("--park-tab: the Teams tab of the --endpoint browser parks when not in use");
+    spawn(park.clone(), host, endpoint);
+    Arc::new(ParkingTransport {
+        inner: session::CdpTransport::new(endpoint),
+        park,
+    })
+}
+
+pub fn spawn(clock: Arc<ParkClock>, host: impl ParkHost, endpoint: &str) {
     let transport = session::CdpTransport::new(endpoint);
     app_base::runtime::handle().spawn(async move {
         while !clock.given_up() {
             tokio::time::sleep(PARK_POLL).await;
-            // the proxy can make the park page a blocked download, so dont park behind it
-            if browser.behind_mcas() {
+            if host.keep_loaded() || !clock.due(Instant::now()) {
                 continue;
             }
-            if !clock.due(Instant::now()) || browser.is_busy() || browser.is_visible_managed() {
-                continue;
-            }
-            // False for a parked tab, a login page and a Teams that has not signed in yet.
-            if !browser.teams_has_msal_cache().await || !clock.due(Instant::now()) {
+            if !host.ready_to_park().await || !clock.due(Instant::now()) {
                 continue;
             }
             let attempt = clock.mark_use();
-            let landed = match park(&browser, &transport, &clock, attempt).await {
+            let landed = match park(&host, &transport, &clock, attempt).await {
                 Attempt::Inconclusive => continue,
                 Attempt::Landed => {
                     log::info!("Teams tab parked");
@@ -173,13 +298,13 @@ enum Attempt {
 }
 
 async fn park(
-    browser: &browser::Browser,
+    host: &impl ParkHost,
     transport: &session::CdpTransport,
     clock: &ParkClock,
     attempt: u64,
 ) -> Attempt {
     // look at the tab itself, the mcas flag of the browser can be behind
-    let Ok(tabs) = browser.tabs().await else {
+    let Some(tabs) = host.read_tabs().await else {
         return Attempt::Inconclusive;
     };
     if !should_park(&tabs) {
@@ -204,7 +329,7 @@ async fn park(
         log::debug!("park navigation lost the tab: {error}");
         return Attempt::Inconclusive;
     }
-    let read_tabs = || async { browser.tabs().await.ok() };
+    let read_tabs = || host.read_tabs();
     landed(read_tabs, clock, attempt, PARK_WAIT).await
 }
 
@@ -243,19 +368,23 @@ fn teams_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
     tabs.iter().find(|tab| tab.app == Some(browser::App::Teams))
 }
 
-/// Parks only when every Teams tab has a known host off the MCAS proxy. The navigation picks
-/// its own Teams tab, so one tab on the proxy is enough to leave them all alone.
+/// Parks only when every Teams tab is on the park page's own host, so off the MCAS proxy and
+/// not on the other Teams host. The navigation picks its own Teams tab, so one tab elsewhere
+/// is enough to leave them all alone.
 fn should_park(tabs: &[browser::Tab]) -> bool {
     let mut teams = tabs
         .iter()
         .filter(|tab| tab.app == Some(browser::App::Teams))
         .peekable();
-    teams.peek().is_some()
-        && teams.all(|tab| {
-            tab.host
-                .as_deref()
-                .is_some_and(|host| !host.ends_with(session::MCAS_SUFFIX))
-        })
+    teams.peek().is_some() && teams.all(|tab| tab.host.as_deref().is_some_and(on_park_host))
+}
+
+fn on_park_host(host: &str) -> bool {
+    session::App::Teams
+        .park_url(false)
+        .strip_prefix("https://")
+        .and_then(|rest| rest.strip_prefix(host))
+        .is_some_and(|path| path.starts_with('/'))
 }
 
 #[cfg(test)]
@@ -321,6 +450,29 @@ mod tests {
     #[test]
     fn a_tab_on_the_plain_host_is_parked() {
         assert!(should_park(&[tab(Some("teams.cloud.microsoft"))]));
+    }
+
+    #[test]
+    fn a_tab_on_the_other_teams_host_is_not_parked() {
+        assert!(!should_park(&[tab(Some("teams.microsoft.com"))]));
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_transport_keeps_the_tab_while_the_session_uses_it() {
+        let park = clock_used(PARK_DELAY);
+        let transport = ParkingTransport {
+            inner: session::CdpTransport::new("http://127.0.0.1:1"),
+            park: park.clone(),
+        };
+        transport.hold(session::App::Teams, true);
+        assert!(!park.due(Instant::now()));
+        transport.hold(session::App::Teams, false);
+        assert!(park.due(Instant::now()));
+        let _ = transport.wake(session::App::Teams).await;
+        assert!(!park.due(Instant::now()));
+        *park.last_use.lock().unwrap() = Instant::now() - PARK_DELAY;
+        let _ = transport.open(session::App::Teams, false).await;
+        assert!(!park.due(Instant::now()));
     }
 
     #[test]

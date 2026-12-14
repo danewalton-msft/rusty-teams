@@ -253,12 +253,15 @@ impl AccountSession {
         if let Some(browser) = &self.browser {
             return browser.start(self.store.clone());
         }
-        Arc::new(session::CdpTransport::new(
-            arguments
-                .endpoint
-                .as_deref()
-                .unwrap_or(session::DEFAULT_ENDPOINT),
-        ))
+        let endpoint = arguments
+            .endpoint
+            .as_deref()
+            .unwrap_or(session::DEFAULT_ENDPOINT);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if arguments.park_tab {
+            return crate::linux_park::endpoint_transport(endpoint);
+        }
+        Arc::new(session::CdpTransport::new(endpoint))
     }
 
     /// Unregisters the session's presence endpoint when the app quits.

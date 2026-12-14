@@ -93,6 +93,7 @@ After each call, a pseudonymized call report is saved to the app data folder `ca
 - Settings > General > Teams session browser picks another one.
 - The browser runs headless with its own profile and only shows a window when Teams asks you to sign in.
 - `--endpoint` connects to a Chrome you started yourself.
+- With `--endpoint`, add `--park-tab` to save memory. After a minute without use, the app swaps that browser's Teams tab for a blank page on the Teams site, as it does with its own browser. It brings Teams back when it needs it. A Teams tab in the window you are using is left alone.
 
 </details>
 

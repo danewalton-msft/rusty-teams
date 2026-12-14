@@ -145,6 +145,16 @@ pub(crate) fn parse_tabs(body: &[u8]) -> Result<Vec<Tab>, BrowserError> {
         .collect())
 }
 
+/// The tabs of a browser the app does not run (`--endpoint`), from the session's target list.
+/// That list has no tab ids, so `id` stays empty.
+pub fn tabs_from_targets(targets: &[session::Target]) -> Vec<Tab> {
+    targets
+        .iter()
+        .filter(|target| target.kind == "page")
+        .map(|target| tab_from_url(String::new(), &target.url))
+        .collect()
+}
+
 /// Login pages of these tenants, e.g. a guest org's sign-in left open when the window went home.
 pub(crate) fn tenant_login_tab_ids(body: &[u8], tenants: &[String]) -> Vec<String> {
     let Ok(targets) = serde_json::from_slice::<Vec<RawTarget>>(body) else {
