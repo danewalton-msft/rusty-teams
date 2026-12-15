@@ -1,7 +1,7 @@
-//! Linux with a Chromium browser: parks the hidden Teams tab on a static page of its own
-//! origin, like the WebView2 host does on Windows. The running Teams web app holds close to a
-//! gigabyte; the parked page keeps the MSAL cache reachable for token refreshes at a fraction
-//! of that. The session wakes the tab when it needs the running app again
+//! Linux and macOS with a Chromium browser: parks the hidden Teams tab on a static page of
+//! its own origin, like the WebView2 host does on Windows. The running Teams web app holds
+//! close to a gigabyte; the parked page keeps the MSAL cache reachable for token refreshes at
+//! a fraction of that. The session wakes the tab when it needs the running app again
 //! (`Transport::wake`), and this parks it once more.
 //!
 //! The quiet period counts from the last time the session opened or woke the tab, not from
@@ -247,19 +247,26 @@ pub fn endpoint_transport(endpoint: &str) -> Arc<dyn session::Transport> {
         transport: session::CdpTransport::new(endpoint),
     };
     log::info!("--park-tab: the Teams tab of the --endpoint browser parks when not in use");
-    spawn(park.clone(), host, endpoint);
+    spawn(park.clone(), host, endpoint, || false);
     Arc::new(ParkingTransport {
         inner: session::CdpTransport::new(endpoint),
         park,
     })
 }
 
-pub fn spawn(clock: Arc<ParkClock>, host: impl ParkHost, endpoint: &str) {
+pub fn spawn(
+    clock: Arc<ParkClock>,
+    host: impl ParkHost,
+    endpoint: &str,
+    on_guest_tenant: impl Fn() -> bool + Send + 'static,
+) {
     let transport = session::CdpTransport::new(endpoint);
     app_base::runtime::handle().spawn(async move {
         while !clock.given_up() {
             tokio::time::sleep(PARK_POLL).await;
-            if host.keep_loaded() || !clock.due(Instant::now()) {
+            if !session_may_park(host.keep_loaded(), on_guest_tenant())
+                || !clock.due(Instant::now())
+            {
                 continue;
             }
             if !host.ready_to_park().await || !clock.due(Instant::now()) {
@@ -284,6 +291,13 @@ pub fn spawn(clock: Arc<ParkClock>, host: impl ParkHost, endpoint: &str) {
             }
         }
     });
+}
+
+/// The MCAS proxy can turn the park page into a blocked download. A guest sign-in moves the tab
+/// onto that tenant, and a wake loads the plain start URL, which drops the tenantId.
+/// A busy or visible managed browser also keeps its tab loaded.
+fn session_may_park(keep_loaded: bool, on_guest_tenant: bool) -> bool {
+    !keep_loaded && !on_guest_tenant
 }
 
 /// What one park attempt says about the park page.
@@ -440,6 +454,13 @@ mod tests {
             web: host.is_some(),
             secure: host.is_some(),
         }
+    }
+
+    #[test]
+    fn a_tab_on_a_guest_tenant_or_behind_mcas_never_parks() {
+        assert!(session_may_park(false, false));
+        assert!(!session_may_park(false, true));
+        assert!(!session_may_park(true, false));
     }
 
     #[test]
