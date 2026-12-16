@@ -156,7 +156,7 @@ mod frames {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use app_ui_kit::layout::{COMFY_RUNWAY_WIDTH, ISLAND_GAP, ROW_PADDING};
+    use app_ui_kit::layout::{COMFY_RUNWAY_WIDTH, ISLAND_GAP, RAIL_WIDTH, ROW_PADDING};
     use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
     use gpui_kit::{
         App, AppContext as _, Bounds, FocusHandle, Pixels, Role, ScrollDelta, ScrollWheelEvent,
@@ -261,7 +261,7 @@ mod frames {
     };
     use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent};
     use std::rc::Rc;
-    use teams_core::{FileCard, FileKind};
+    use teams_core::{ChatSection, FileCard, FileKind};
 
     fn runway_margin(width: f32) -> f32 {
         ((width - COMFY_RUNWAY_WIDTH) / 2.).max(0.)
@@ -275,7 +275,7 @@ mod frames {
         "shell/title-bar/own-status/avatar",
         OWN_AVATAR_DISC,
         "shell/islands",
-        "shell/islands/rail",
+        RAIL_TAG,
         "shell/islands/sidebar",
         "shell/islands/main",
     ];
@@ -565,6 +565,8 @@ mod frames {
         )
     }
 
+    const RAIL_TAG: &str = "shell/islands/rail";
+
     fn violations(
         tags: &[Tag],
         window: Bounds<Pixels>,
@@ -576,7 +578,16 @@ mod frames {
                 .find(|(tag, _)| *tag == path)
                 .map(|(_, bounds)| *bounds)
         };
-        for path in expected {
+        // A narrow window folds the rail into the title bar's menu button.
+        let folded = app_ui_kit::layout::rail_collapsed(f32::from(window.size.width));
+        // The menu button's flyout lays the rail over the islands on purpose.
+        use crate::views::shell::rail_flyout::RAIL_FLYOUT_TAG;
+        let rail_floats = bounds_of(RAIL_FLYOUT_TAG).is_some();
+        for &path in expected {
+            let path = match path {
+                RAIL_TAG if folded => crate::views::shell::rail_flyout::SHOW_APPS_TAG,
+                path => path,
+            };
             if bounds_of(path).is_none() {
                 found.push((
                     format!("{path}:missing"),
@@ -618,7 +629,11 @@ mod frames {
                     && parent_of(path).is_some()
                     && parent_of(path) == parent_of(other)
                     && !overlays(path, other)
-                    && !overlays(other, path);
+                    && !overlays(other, path)
+                    && !(rail_floats
+                        && [*path, *other]
+                            .iter()
+                            .any(|p| [RAIL_TAG, RAIL_FLYOUT_TAG].contains(p)));
                 if siblings && overlaps(*bounds, *other_bounds) {
                     found.push((
                         format!("{path}:overlaps:{other}"),
@@ -675,6 +690,8 @@ mod frames {
                 &RECAP_TAB,
                 &RECAP_REGION,
                 &PEOPLE_PANEL,
+                &crate::views::shell::rail_flyout::SHOW_APPS_TAG,
+                &crate::views::shell::rail_flyout::RAIL_FLYOUT_TAG,
             ])
             .chain(&AGENT_TAGS)
             .chain(SETTINGS_TAGS)
@@ -1261,8 +1278,7 @@ mod frames {
                 };
                 let first_island =
                     bounds_of("shell/islands/sidebar").or_else(|| bounds_of(CALENDAR));
-                if let (Some(rail), Some(island)) = (bounds_of("shell/islands/rail"), first_island)
-                {
+                if let (Some(rail), Some(island)) = (bounds_of(RAIL_TAG), first_island) {
                     let gap =
                         f32::from(island.origin.x) - f32::from(rail.origin.x + rail.size.width);
                     if gap.abs() > 0.5 {
@@ -1469,7 +1485,8 @@ mod frames {
     fn a_narrow_composer_puts_its_actions_below_a_full_width_input(cx: &mut TestAppContext) {
         let (handle, _) = mount(cx);
         let mut visual = VisualTestContext::from_window(handle, cx);
-        visual.simulate_resize(size(px(760.), px(700.)));
+        // Narrow enough that the conversation is tight even with the rail folded away.
+        visual.simulate_resize(size(px(700.), px(700.)));
         collect(&mut visual, Some(COMPOSER_STACKED_ACTIONS_TAG));
         let bounds_of = |visual: &mut VisualTestContext, path: &'static str| {
             visual
@@ -1971,7 +1988,8 @@ mod frames {
         let tags = collect(&mut visual, None);
         let list = visual.debug_bounds(SIDEBAR).expect("chat list rendered");
         let main = visual.debug_bounds(MAIN).expect("main area rendered");
-        assert_eq!(f32::from(list.size.width), 240.);
+        // The rail has folded away at 640, so only the outer gap is left of the list.
+        assert_eq!(f32::from(list.size.width), 640. - 3. * ISLAND_GAP - 360.);
         assert_eq!(f32::from(main.left() - list.right()), ISLAND_GAP);
         let window = rectangle(0., 0., 640., 800.);
         let found: Vec<String> = violations(&tags, window, &[SIDEBAR, MAIN])
@@ -1984,6 +2002,72 @@ mod frames {
         collect(&mut visual, None);
         let list = visual.debug_bounds(SIDEBAR).expect("chat list rendered");
         assert_eq!(f32::from(list.size.width), 520.);
+    }
+
+    /// Below the fold width the rail leaves the islands; the title bar's menu button opens it over
+    /// them. Picking an app, a click outside, Escape or an app shortcut closes it again. A wide
+    /// window brings the rail back in place.
+    #[gpui_kit::test]
+    fn a_narrow_window_folds_the_rail_into_the_menu_button(cx: &mut TestAppContext) {
+        use crate::views::shell::rail_flyout::{RAIL_FLYOUT_TAG, SHOW_APPS_TAG};
+        let (handle, _) = mount(cx);
+        let mut visual = VisualTestContext::from_window(handle, cx);
+        visual.simulate_resize(size(px(700.), px(800.)));
+        collect(&mut visual, Some(SHOW_APPS_TAG));
+        assert!(visual.debug_bounds(RAIL_TAG).is_none(), "rail stays folded");
+        let list = visual.debug_bounds(SIDEBAR).expect("chat list rendered");
+        assert_eq!(f32::from(list.left()), ISLAND_GAP);
+
+        let button = visual.debug_bounds(SHOW_APPS_TAG).expect("menu button");
+        let open = |visual: &mut VisualTestContext| {
+            visual.simulate_click(button.center(), Default::default());
+            collect(visual, Some(RAIL_FLYOUT_TAG))
+        };
+        let closed = |visual: &mut VisualTestContext| {
+            collect(visual, None);
+            visual.debug_bounds(RAIL_FLYOUT_TAG).is_none()
+        };
+
+        let tags = open(&mut visual);
+        let flyout = visual.debug_bounds(RAIL_FLYOUT_TAG).expect("flyout open");
+        let rail = visual.debug_bounds(RAIL_TAG).expect("rail in the flyout");
+        assert!(
+            contains(flyout, rail),
+            "rail {} leaves the flyout {}",
+            describe(rail),
+            describe(flyout)
+        );
+        let window = rectangle(0., 0., 700., 800.);
+        let messages: Vec<String> = violations(&tags, window, &[SIDEBAR, MAIN, RAIL_FLYOUT_TAG])
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert!(messages.is_empty(), "{}", messages.join("\n"));
+
+        // The first app sits at the top of the rail.
+        let first_app = point(rail.center().x, rail.top() + px(RAIL_WIDTH / 2.));
+        visual.simulate_click(first_app, Default::default());
+        assert!(closed(&mut visual), "picking an app closes");
+
+        open(&mut visual);
+        let main = visual.debug_bounds(MAIN).expect("main area rendered");
+        visual.simulate_click(main.center(), Default::default());
+        assert!(closed(&mut visual), "outside click closes");
+
+        open(&mut visual);
+        visual.simulate_keystrokes("escape");
+        assert!(closed(&mut visual), "Escape closes");
+
+        open(&mut visual);
+        visual.simulate_keystrokes("ctrl-2");
+        assert!(closed(&mut visual), "an app shortcut closes");
+
+        visual.simulate_resize(size(px(1280.), px(800.)));
+        collect(&mut visual, Some(RAIL_TAG));
+        assert!(
+            visual.debug_bounds(SHOW_APPS_TAG).is_none(),
+            "no menu button when wide"
+        );
     }
 
     #[gpui_kit::test]
@@ -3339,6 +3423,17 @@ mod frames {
     }
 
     #[gpui_kit::test]
+    fn settings_dialog_keeps_its_inset_in_french(cx: &mut TestAppContext) {
+        let _locale = crate::i18n::locale_test_lock();
+        app_base::ui_locale::apply_locale("fr");
+        let sections: Vec<_> = SETTINGS_SECTIONS
+            .into_iter()
+            .filter(|section| *section != SettingsSection::Devices)
+            .collect();
+        check_settings_dialog(cx, &sections);
+    }
+
+    #[gpui_kit::test]
     fn settings_dialog_keeps_its_inset_in_the_teams_scheme(cx: &mut TestAppContext) {
         crate::theme::set_thread_scheme(Some("teams"));
         check_settings_dialog(cx, &[SettingsSection::Appearance, SettingsSection::General]);
@@ -3763,13 +3858,13 @@ mod frames {
     }
 
     #[gpui_kit::test]
-    fn text_viewer_copies_everything_after_ctrl_a_ctrl_c(cx: &mut TestAppContext) {
+    fn text_viewer_copies_everything_after_select_all(cx: &mut TestAppContext) {
         let (handle, _state) = mount(cx);
         let mut visual = VisualTestContext::from_window(handle, cx);
         visual
             .update(|window, cx| open_with_text_for_test(b"one\ntwo\nthree".to_vec(), window, cx));
         visual.run_until_parked();
-        visual.simulate_keystrokes("ctrl-a ctrl-c");
+        visual.simulate_keystrokes("secondary-a secondary-c");
         let copied = visual.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("one\ntwo\nthree"));
     }
@@ -3793,7 +3888,7 @@ mod frames {
         visual.simulate_mouse_down(row(0.), MouseButton::Left, Default::default());
         visual.simulate_mouse_move(row(1.), MouseButton::Left, Default::default());
         visual.simulate_mouse_up(row(1.), MouseButton::Left, Default::default());
-        visual.simulate_keystrokes("ctrl-c");
+        visual.simulate_keystrokes("secondary-c");
         let copied = visual
             .read_from_clipboard()
             .and_then(|item| item.text())
@@ -4132,6 +4227,37 @@ mod frames {
                 "popup-menu:check-inset",
             ]
         );
+    }
+
+    /// The demo keeps a favorite channel in Favorites between two chats. Its row takes the chat
+    /// row's slot, with message previews and without, and never runs into the row below it.
+    #[gpui_kit::test]
+    fn a_favorite_channel_fills_a_chat_row_slot(cx: &mut TestAppContext) {
+        use crate::views::sidebar::channel_row_selector;
+        let (handle, app) = mount(cx);
+        let mut visual = VisualTestContext::from_window(handle, cx);
+        visual.simulate_resize(size(px(1280.), px(800.)));
+        let channel: &'static str =
+            Box::leak(channel_row_selector("demo-channel-1-2").into_boxed_str());
+        let below: &'static str =
+            Box::leak(chat_row_selector("demo-chat-release").into_boxed_str());
+        for (previews, height) in [(true, 54.), (false, 32.)] {
+            visual.update(|_, cx| {
+                app.update(cx, |state, cx| {
+                    state.set_chat_section(ChatSection::MessagePreviews, previews, cx)
+                })
+            });
+            collect(&mut visual, Some(channel));
+            let row = visual
+                .debug_bounds(channel)
+                .expect("favorite channel listed");
+            let next = visual.debug_bounds(below).expect("next favorite listed");
+            assert_eq!(f32::from(row.size.height), height, "previews {previews}");
+            assert!(
+                row.bottom() <= next.top(),
+                "previews {previews}: row runs into the next one"
+            );
+        }
     }
 
     #[gpui_kit::test]
@@ -5990,6 +6116,11 @@ const STATE_RING_COLORS: &[&str] = &[
 ];
 const OUTLINE_ALLOWLIST: &[(&str, &str, &str)] = &[
     (
+        "views/reaction_pills.rs",
+        "theme::accent().opacity(MINE_RING_ALPHA)",
+        "state signal (own reaction), a tinted ring that keeps the emoji readable on the pill",
+    ),
+    (
         "notify/ring_view.rs",
         "theme::green()",
         "state signal (pulsing ring around the caller while it rings), not a resting outline",
@@ -6075,6 +6206,11 @@ const OUTLINE_ALLOWLIST: &[(&str, &str, &str)] = &[
     ),
     (
         "views/new_meeting_dialog.rs",
+        "theme::border()",
+        "input field",
+    ),
+    (
+        "views/forward_meeting_dialog.rs",
         "theme::border()",
         "input field",
     ),

@@ -121,31 +121,25 @@ impl Session {
         config: SessionConfig,
     ) -> Result<Self> {
         transport.check().await?;
-        let tabs = Arc::new(
-            config
-                .apps
-                .iter()
-                .copied()
-                .map(|app| (app, Mutex::new(None)))
-                .collect(),
-        );
         Ok(Session {
             native: native_http(&config),
             tenant: None,
             transport,
+            tabs: Self::page_connections(&config),
             config,
-            // The personal path runs a narrower app set, so the queue follows the config.
-            tabs,
             force_refresh: Arc::new(AtomicUsize::new(0)),
             no_token_until: Arc::default(),
             token_waits: Arc::default(),
         })
     }
 
-    fn page_connections() -> Arc<HashMap<App, Mutex<Option<TabControl>>>> {
+    /// The personal path runs its own app set, so the queue follows the config.
+    fn page_connections(config: &SessionConfig) -> Arc<HashMap<App, Mutex<Option<TabControl>>>> {
         Arc::new(
-            App::ALL
-                .into_iter()
+            config
+                .apps
+                .iter()
+                .copied()
                 .map(|app| (app, Mutex::new(None)))
                 .collect(),
         )
@@ -155,7 +149,7 @@ impl Session {
     /// Clones of the returned session share its queue and still serialize with each other.
     pub fn with_independent_page_queue(&self) -> Session {
         Session {
-            tabs: Self::page_connections(),
+            tabs: Self::page_connections(&self.config),
             ..self.clone()
         }
     }
@@ -203,6 +197,8 @@ impl Session {
     }
 
     /// Requests with credentials to a host outside [`crate::trusted_url::MICROSOFT_HOSTS`] answer status 0 and are never sent.
+    /// An anonymous request that carries a body token is refused the same way: the host check is
+    /// skipped for anonymous requests, and the page inserts each body token whatever the host is.
     pub async fn batch(&self, requests: &[Request], scope: &Scope) -> Result<Vec<ApiResponse>> {
         self.batch_with(requests, scope, None).await
     }
@@ -226,7 +222,13 @@ impl Session {
         let mut results: Vec<Option<ApiResponse>> = vec![None; requests.len()];
         let mut pending: Vec<usize> = Vec::with_capacity(requests.len());
         for (index, request) in requests.iter().enumerate() {
-            if request.anonymous || may_carry_credentials(&request.url) {
+            // Anonymous skips the host check, so it may only stay anonymous while no token rides in the body.
+            let allowed = if request.anonymous {
+                request.body_tokens.is_empty()
+            } else {
+                may_carry_credentials(&request.url)
+            };
+            if allowed {
                 pending.push(index);
             } else {
                 results[index] = Some(refused_untrusted_host());
@@ -823,6 +825,30 @@ mod tests {
                 )],
                 &Scope::graph("x"),
             )
+            .await
+            .unwrap();
+        assert_eq!(answers[0].status, 0);
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_request_with_a_body_token_is_refused() {
+        let session =
+            Session::with_transport(Arc::new(HoldRecorder::default()), SessionConfig::default())
+                .await
+                .unwrap();
+        let mut request = Request::with_body(
+            Method::Post,
+            "https://upload.example.com/session",
+            json!({"data": "{{token}}"}),
+        )
+        .with_body_token(
+            "https://graph.microsoft.com",
+            "Files.ReadWrite",
+            "{{token}}",
+        );
+        request.anonymous = true;
+        let answers = session
+            .batch(&[request], &Scope::graph("Files.ReadWrite"))
             .await
             .unwrap();
         assert_eq!(answers[0].status, 0);

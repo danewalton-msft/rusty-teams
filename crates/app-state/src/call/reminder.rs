@@ -302,7 +302,7 @@ impl MeetingToasts {
                 continue;
             };
             let subject = if event.subject.is_empty() {
-                "(No title)".to_owned()
+                app_base::ui_locale::tr("calendar.peek.no_title")
             } else {
                 event.subject.clone()
             };
@@ -341,6 +341,10 @@ fn reminder_source_events<'a>(
         .map(|event| event.object_id.as_str())
         .collect();
     for event in &calendar_week.events {
+        // Group and shared calendars hold other people's meetings: no toast for those.
+        if event.source == chatsvc::CalendarSource::OutlookOther {
+            continue;
+        }
         if known.insert(event.object_id.as_str()) {
             events.push(event);
         }

@@ -2,6 +2,7 @@ _version: 1
 meta:
   native_name: Polski
 common:
+  copied: Skopiowano
   cancel: Anuluj
   save: Zapisz
   upload: Przekaż
@@ -103,6 +104,7 @@ settings:
     theme: MOTYW
     appearance_and_sound: WYGLĄD I DŹWIĘK
     sound: DŹWIĘK
+    spellcheck: SPRAWDZANIE PISOWNI
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -192,6 +194,12 @@ settings:
     connected: "Połączono Kalendarz Google (%{email})."
     picker_connect_hint: Połącz z Google w Ustawienia › Kalendarz
   general:
+    spellcheck: Sprawdzanie pisowni
+    spellcheck_detail: Podkreślaj błędnie napisane słowa w polu tworzenia wiadomości
+    spellcheck_languages: Języki
+    spellcheck_languages_detail: Słowniki, których brakuje w systemie, są pobierane z GitHuba (wooorm/dictionaries)
+    spellcheck_download_failed: "Nie udało się pobrać: %{languages}"
+    spellcheck_downloading: "%{language} (pobieranie...)"
     auto_start: Automatycznie uruchamiaj Teams
     open_in_background: Otwieraj aplikację w tle
     reopen_last_view: "Wracaj do ostatniego miejsca"
@@ -222,6 +230,15 @@ settings:
     behavior_never: Nigdy nie tłumacz
     never_translate: Nigdy nie tłumacz wiadomości w tych językach
   notifications:
+    weekly_pause: "Cotygodniowa przerwa"
+    pause_detail: "Wstrzymaj powiadomienia na tym urządzeniu w wybranych godzinach czasu lokalnego."
+    pause_days: "Dni rozpoczęcia przerwy"
+    pause_start: "Godzina rozpoczęcia"
+    pause_end: "Godzina zakończenia"
+    next_day: "Kończy się następnego dnia"
+    scheduled_now: "Zaplanowana przerwa trwa"
+    end_manual: "Zakończ ręczną przerwę"
+    schedule_error: "Nie udało się zapisać cotygodniowej przerwy."
     flash_taskbar: Migaj paskiem zadań po otrzymaniu powiadomień
     flash_taskbar_detail: "Przy nowych wiadomościach, dopóki nie otworzysz okna"
     play_sounds: Odtwarzaj dźwięki z powiadomieniami
@@ -282,8 +299,10 @@ settings:
 rail:
   activity: Aktywność
   chat: Czat
+  chat_short: Czat
   teams: Zespoły
   calendar: Kalendarz
+  calendar_short: Kalendarz
   calls: Połączenia
   agents: Agenci
   shortcut_activity: Otwórz Aktywność
@@ -397,6 +416,7 @@ install:
 calls:
   notice:
     not_connected: Jeszcze nie połączono z Teams
+    call_elsewhere: "Jesteś już w rozmowie w innej organizacji"
     read_only: Połączenia są wyłączone w trybie tylko do odczytu
     not_callable: Z tym czatem nie można się połączyć
     meeting_unavailable: Nie można dołączyć do tego spotkania
@@ -451,8 +471,10 @@ calls:
     hold_change_failed: Zawieszenie się nie powiodło
     recording_stop_failed: Nie udało się zatrzymać nagrywania
     background_image_failed: Nie można użyć tego obrazu tła
+    camera_effects_failed: Nie udało się uruchomić efektów kamery. Obraz z kamery pozostanie ukryty, dopóki jest wybrane tło.
     camera_stopped: "Kamera zatrzymana: %{detail}"
     screen_share_stopped: "Udostępnianie ekranu zatrzymane: %{detail}"
+    share_stopped_group_call: "Udostępnianie ekranu zatrzymało się, gdy rozmowa stała się grupowa"
     admit_failed: Nie udało się wpuścić tej osoby
     admit_all_failed: Nie udało się wpuścić wszystkich
     deny_failed: Nie udało się odmówić tej osobie
@@ -626,6 +648,8 @@ calendar:
     next_month_short: Następny miesiąc
     add_calendar: Dodaj kalendarz
     my_calendars: Moje kalendarze
+    outlook_groups: Grupy
+    outlook_no_access: Brak dostępu
     show_all: Pokaż wszystkie
     show_fewer: Pokaż mniej
     series: Seria
@@ -729,6 +753,7 @@ auth:
     checking: Sprawdzanie…
 shell:
   settings_and_more: Ustawienia i nie tylko
+  show_apps: Pokaż aplikacje
   search_hint: Szukaj czatów, osób i kanałów
   restart_to_update: Uruchom ponownie, aby zaktualizować
   restarting: Ponowne uruchamianie...
@@ -814,6 +839,8 @@ sidebar:
   message_deleted: Wiadomość usunięta
   chat_message_deleted: Ta wiadomość została usunięta
 shortcuts:
+  search: "Szukaj według akcji lub klawiszy"
+  empty: "Brak pasujących skrótów"
   title: Skróty klawiaturowe
   group:
     general: Ogólne
@@ -922,6 +949,15 @@ composer:
   placeholder: Wpisz wiadomość
   message_to: "Wiadomość do: %{name}"
   reply_in_thread: Odpowiedz w wątku
+  spelling:
+    finding_suggestions: Szukanie sugestii...
+    no_suggestions: Brak sugestii
+    add_to_dictionary: Dodaj do słownika
+  menu:
+    cut: Wytnij
+    copy: Kopiuj
+    paste: Wklej
+    select_all: Zaznacz wszystko
 typing:
   one_on_one: pisze...
   named: "%{name} pisze..."
@@ -929,3 +965,5 @@ typing:
   tooltip_two: "%{first} i %{second} piszą"
   tooltip_many: Piszą
   many: "Liczba piszących osób: %{count}..."
+shared_tab:
+  copy_links: "Kopiuj linki (%{count})"

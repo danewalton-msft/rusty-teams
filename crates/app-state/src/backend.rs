@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use crate::browser_sign_in::BrowserSignInState;
 use crate::call::{CallLauncher, fetch_window};
 use crate::presence_link::{self, LinkSignal};
+use crate::renewal_wait::RenewalWait;
 
 pub type Engine = SyncEngine<Graph>;
 
@@ -110,6 +111,8 @@ pub enum BackendEvent {
     Synced(DateTime<Utc>),
     LiveRetry(Arc<Notify>),
     Orgs(Vec<app_base::orgs::Org>),
+    /// Opens the account's guest orgs on the home org's session.
+    Opener(OrgOpener),
     /// Microsoft refused the open guest org's tokens while the home org still signs in.
     GuestOrgRefused(String),
     OrgMessage(crate::org_watch::OrgMessage),
@@ -150,6 +153,7 @@ impl BackendEvent {
             BackendEvent::Synced(_) => "Synced".into(),
             BackendEvent::LiveRetry(_) => "LiveRetry".into(),
             BackendEvent::Orgs(_) => "Orgs".into(),
+            BackendEvent::Opener(_) => "Opener".into(),
             BackendEvent::GuestOrgRefused(_) => "GuestOrgRefused".into(),
             BackendEvent::OrgMessage(_) => "OrgMessage".into(),
             BackendEvent::OrgSignIn { .. } => "OrgSignIn".into(),
@@ -188,6 +192,29 @@ pub fn classify_core_error(error: &teams_core::Error) -> ConnectionState {
     match error {
         teams_core::Error::Graph(graph::Error::Session(inner)) => classify_session_error(inner),
         other => ConnectionState::Failed(shorten(&other.to_string())),
+    }
+}
+
+/// Like [`classify_session_error`], but an expired Teams session waits for Teams to renew it.
+/// A real refusal by Microsoft (e.g. MFA, `invalid_grant`) aborts any pending wait right away.
+fn session_error_state(error: &session::Error, renewal: &RenewalWait) -> ConnectionState {
+    if error.teams_session_expired() {
+        renewal.expired()
+    } else {
+        if error.refresh_refused() || matches!(error, session::Error::LoginRequired(_)) {
+            renewal.abort();
+        }
+        classify_session_error(error)
+    }
+}
+
+/// Like [`classify_core_error`], but an expired Teams session waits for Teams to renew it.
+fn core_error_state(error: &teams_core::Error, renewal: &RenewalWait) -> ConnectionState {
+    match error {
+        teams_core::Error::Graph(graph::Error::Session(inner)) => {
+            session_error_state(inner, renewal)
+        }
+        other => classify_core_error(other),
     }
 }
 
@@ -262,9 +289,9 @@ pub(crate) fn live_start_refused(error: &chatsvc::Error) -> bool {
 }
 
 /// What a sync that worked says about the connection: online, unless live updates are refused.
-fn connection_after_sync(live_refused: bool) -> ConnectionState {
+fn connection_after_sync(live_refused: bool, renewal: &RenewalWait) -> ConnectionState {
     if live_refused {
-        ConnectionState::LoginRequired
+        renewal.refused()
     } else {
         ConnectionState::Online
     }
@@ -307,8 +334,6 @@ pub fn start(
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
-    guest_tenant: Option<String>,
-    refused_org: Option<String>,
     presence: presence_link::Unregister,
 ) -> mpsc::UnboundedReceiver<BackendEvent> {
     start_with_context(
@@ -317,21 +342,18 @@ pub fn start(
         transport,
         ringable,
         activity,
-        guest_tenant,
-        refused_org,
         TeamsContext::Work,
         presence,
     )
 }
 
+/// Starts the account's home org into `store`. Its events bring an [`OrgOpener`] for the other orgs.
 pub fn start_with_context(
     account: Account,
     store: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
-    guest_tenant: Option<String>,
-    refused_org: Option<String>,
     context: TeamsContext,
     presence: presence_link::Unregister,
 ) -> mpsc::UnboundedReceiver<BackendEvent> {
@@ -340,16 +362,7 @@ pub fn start_with_context(
         crate::runtime::handle().spawn(request_count_loop());
     }
     crate::runtime::handle().spawn(supervise(
-        account,
-        store,
-        transport,
-        ringable,
-        activity,
-        guest_tenant,
-        refused_org,
-        context,
-        presence,
-        sender,
+        account, store, transport, ringable, activity, context, presence, sender,
     ));
     receiver
 }
@@ -360,8 +373,6 @@ async fn supervise(
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
-    guest_tenant: Option<String>,
-    refused_org: Option<String>,
     context: TeamsContext,
     presence: presence_link::Unregister,
     events: EventSender,
@@ -371,111 +382,278 @@ async fn supervise(
         crate::personal_sync::supervise_personal(store, transport, events).await;
         return;
     }
-    let refusal = RefusalOnce {
-        account: account.clone(),
-        handled: Arc::default(),
-    };
-    let home = loop {
-        match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
-            Ok(session) => break session,
-            Err(error) => {
-                let state = classify_session_error(&error);
-                let switch = matches!(state, ConnectionState::UnsupportedAccount);
-                let wait = retry_after(&state);
-                let _ = events.send(BackendEvent::Connection(state));
-                if switch {
-                    refuse_consumer_token(&refusal, &events).await;
-                }
-                // UnsupportedAccount waits a minute: no sign-in loop, and a work account in the same browser is picked up.
-                tokio::time::sleep(wait).await;
-            }
-        }
-    };
+    let home = Home::connect(account, transport, &events).await;
+    let watches = OrgWatches::default();
     tokio::spawn(org_list(
-        home.clone(),
-        guest_tenant.clone(),
-        refused_org,
+        home.session.clone(),
+        watches.clone(),
         events.clone(),
     ));
-    tokio::spawn(msal_key_loop(home.clone()));
+    tokio::spawn(msal_key_loop(home.session.clone()));
+    let org = OrgBackend::open(&home, None, store, &events);
     // Calls stay on the home tenant's registration, like rings for the home org while a guest org is open.
-    // Chat files of a guest org go to the home OneDrive: the guest tenant has none.
-    let (session, home_drive) = match &guest_tenant {
-        Some(tenant) => (home.in_tenant(tenant), Some(home.clone())),
-        None => (home.clone(), None),
-    };
-    let build = || {
-        let graph = Graph::new(session.clone());
-        let graph = match &home_drive {
-            Some(home) => graph.with_home_drive(home.clone()),
-            None => graph,
-        };
-        SyncEngine::new(graph, store.clone())
-            .with_folder_source(Arc::new(ChatsvcFolderSource::new(&session)))
-    };
-    let engine = image_directory(&account)
-        .and_then(|directory| {
-            build()
-                .with_image_dir(&directory, IMAGE_CACHE_MAX_BYTES)
-                .ok()
-        })
-        .unwrap_or_else(build);
-    let engine = Arc::new(engine);
-    let _ = events.send(BackendEvent::Engine(engine.clone()));
     let ring_events = events.clone();
-    let launcher = CallLauncher::start(transport, ringable, move |event| {
+    let launcher = CallLauncher::start(home.transport.clone(), ringable, move |event| {
         let _ = ring_events.send(BackendEvent::Ring(event));
     });
-    let _ = events.send(BackendEvent::Calls(launcher));
-    tokio::spawn(forward_core_events(engine.clone(), events.clone()));
-    let (nudge, nudges) = mpsc::unbounded_channel();
-    let resend = Arc::new(Notify::new());
-    let link = presence_link::start(&session, activity.clone(), resend.clone(), &presence);
-    let live_retry = Arc::new(Notify::new());
-    let live_refused = Arc::new(AtomicBool::new(false));
-    let live = Arc::new(AtomicBool::new(false));
-    let first_read_started = Arc::new(AtomicBool::new(false));
-    let network_back = Arc::new(Notify::new());
-    // The banner's retry and a finished sign-in reconnect everything at once, not only live updates.
-    let reconnect = Arc::new(Notify::new());
-    let _ = events.send(BackendEvent::LiveRetry(reconnect.clone()));
-    tokio::spawn(reconnect_loop(
-        reconnect,
-        [home.clone(), session.clone()],
-        nudge.clone(),
-        live_retry.clone(),
-    ));
-    tokio::spawn(realtime_loop(
-        session.clone(),
-        refusal.clone(),
-        engine.clone(),
-        events.clone(),
-        nudge,
-        activity,
-        resend,
-        link,
-        live_retry,
-        live_refused.clone(),
-        live.clone(),
-        first_read_started.clone(),
-        network_back.clone(),
-    ));
-    // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
-    let open_guest = guest_tenant.map(|tenant| (tenant, home.clone()));
-    tokio::spawn(calendar_loop(account, home, store.clone(), events.clone()));
-    tokio::spawn(presence_resubscribe_loop(engine.clone()));
-    refresh_loop(
-        engine,
-        refusal,
-        events,
-        nudges,
-        open_guest,
-        live_refused,
-        live,
-        first_read_started,
-        network_back,
-    )
-    .await;
+    let _ = events.send(BackendEvent::Calls(launcher.clone()));
+    let _ = events.send(BackendEvent::Opener(OrgOpener {
+        home: home.clone(),
+        launcher,
+        activity: activity.clone(),
+        presence: presence.clone(),
+        watches,
+    }));
+    org.run(activity, presence, events).await;
+}
+
+/// Opens a guest org of a signed-in account on its home session, with the org's own cache and
+/// events, and stops that org's watch while it is open.
+#[derive(Clone)]
+pub struct OrgOpener {
+    home: Home,
+    launcher: Arc<CallLauncher>,
+    activity: watch::Receiver<bool>,
+    presence: presence_link::Unregister,
+    watches: OrgWatches,
+}
+
+impl OrgOpener {
+    pub fn open(&self, tenant: &str, store: Arc<Store>) -> OpenOrg {
+        self.watches.opened(tenant);
+        let (events, receiver) = mpsc::unbounded_channel();
+        let org = OrgBackend::open(&self.home, Some(tenant.to_owned()), store, &events);
+        let _ = events.send(BackendEvent::Calls(self.launcher.clone()));
+        let task = crate::runtime::handle().spawn(org.run(
+            self.activity.clone(),
+            self.presence.clone(),
+            events,
+        ));
+        OpenOrg {
+            events: Some(receiver),
+            task: task.abort_handle(),
+        }
+    }
+}
+
+/// A guest org's running sync. Dropping it stops the sync; the org gets no watch again until
+/// it is opened again.
+pub struct OpenOrg {
+    pub events: Option<mpsc::UnboundedReceiver<BackendEvent>>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for OpenOrg {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The watches of the orgs that are not open, and the orgs that must not get one.
+#[derive(Clone, Default)]
+struct OrgWatches(Arc<std::sync::Mutex<WatchList>>);
+
+#[derive(Default)]
+struct WatchList {
+    running: std::collections::HashMap<String, tokio::task::AbortHandle>,
+    opened: std::collections::HashSet<String>,
+}
+
+impl OrgWatches {
+    fn opened(&self, tenant: &str) {
+        if let Ok(mut list) = self.0.lock() {
+            if let Some(watch) = list.running.remove(tenant) {
+                watch.abort();
+            }
+            list.opened.insert(tenant.to_owned());
+        }
+    }
+
+    fn start(&self, tenant: &str, watch: impl Future<Output = ()> + Send + 'static) {
+        let Ok(mut list) = self.0.lock() else {
+            return;
+        };
+        if !list.opened.contains(tenant) {
+            let task = tokio::spawn(watch);
+            list.running.insert(tenant.to_owned(), task.abort_handle());
+        }
+    }
+}
+
+/// What the orgs of one signed-in account share: the home tenant's session, the transport it
+/// runs on and the consumer token decision.
+#[derive(Clone)]
+struct Home {
+    account: Account,
+    session: Session,
+    transport: Arc<dyn Transport>,
+    refusal: RefusalOnce,
+    renewal: Arc<RenewalWait>,
+}
+
+impl Home {
+    async fn connect(
+        account: Account,
+        transport: Arc<dyn Transport>,
+        events: &EventSender,
+    ) -> Home {
+        let refusal = RefusalOnce {
+            account: account.clone(),
+            handled: Arc::default(),
+        };
+        let renewal = Arc::new(RenewalWait::default());
+        let session = loop {
+            match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
+                Ok(session) => {
+                    renewal.renewed();
+                    break session;
+                }
+                Err(error) => {
+                    let state = session_error_state(&error, &renewal);
+                    let switch = matches!(state, ConnectionState::UnsupportedAccount);
+                    let wait = retry_after(&state);
+                    let _ = events.send(BackendEvent::Connection(state));
+                    if switch {
+                        refuse_consumer_token(&refusal, events).await;
+                    }
+                    // UnsupportedAccount waits a minute: no sign-in loop, and a work account in the same browser is picked up.
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        };
+        Home {
+            account,
+            session,
+            transport,
+            refusal,
+            renewal,
+        }
+    }
+}
+
+/// One org's sync: its engine on the org's own cache and the loops that keep it current.
+struct OrgBackend {
+    home: Home,
+    session: Session,
+    guest_tenant: Option<String>,
+    store: Arc<Store>,
+    engine: Arc<Engine>,
+}
+
+impl OrgBackend {
+    /// Builds the org's engine and hands it to the window.
+    fn open(
+        home: &Home,
+        guest_tenant: Option<String>,
+        store: Arc<Store>,
+        events: &EventSender,
+    ) -> OrgBackend {
+        // Chat files of a guest org go to the home OneDrive: the guest tenant has none.
+        let (session, home_drive) = match &guest_tenant {
+            Some(tenant) => (home.session.in_tenant(tenant), Some(home.session.clone())),
+            None => (home.session.clone(), None),
+        };
+        let build = || {
+            let graph = Graph::new(session.clone());
+            let graph = match &home_drive {
+                Some(home) => graph.with_home_drive(home.clone()),
+                None => graph,
+            };
+            SyncEngine::new(graph, store.clone())
+                .with_folder_source(Arc::new(ChatsvcFolderSource::new(&session)))
+        };
+        let engine = image_directory(&home.account)
+            .and_then(|directory| {
+                build()
+                    .with_image_dir(&directory, IMAGE_CACHE_MAX_BYTES)
+                    .ok()
+            })
+            .unwrap_or_else(build);
+        let engine = Arc::new(engine);
+        let _ = events.send(BackendEvent::Engine(engine.clone()));
+        OrgBackend {
+            home: home.clone(),
+            session,
+            guest_tenant,
+            store,
+            engine,
+        }
+    }
+
+    async fn run(
+        self,
+        activity: watch::Receiver<bool>,
+        presence: presence_link::Unregister,
+        events: EventSender,
+    ) {
+        let OrgBackend {
+            home,
+            session,
+            guest_tenant,
+            store,
+            engine,
+        } = self;
+        // Owned here, so stopping a guest org stops all of its loops.
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(forward_core_events(engine.clone(), events.clone()));
+        let (nudge, nudges) = mpsc::unbounded_channel();
+        let resend = Arc::new(Notify::new());
+        let link = presence_link::start(&session, activity.clone(), resend.clone(), &presence);
+        let live_retry = Arc::new(Notify::new());
+        let live_refused = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(AtomicBool::new(false));
+        let first_read_started = Arc::new(AtomicBool::new(false));
+        let network_back = Arc::new(Notify::new());
+        // The banner's retry and a finished sign-in reconnect everything at once, not only live updates.
+        let reconnect = Arc::new(Notify::new());
+        let _ = events.send(BackendEvent::LiveRetry(reconnect.clone()));
+        tasks.spawn(reconnect_loop(
+            reconnect,
+            [home.session.clone(), session.clone()],
+            nudge.clone(),
+            live_retry.clone(),
+        ));
+        tasks.spawn(realtime_loop(
+            session.clone(),
+            home.refusal.clone(),
+            engine.clone(),
+            events.clone(),
+            nudge,
+            activity,
+            resend,
+            link,
+            live_retry,
+            live_refused.clone(),
+            live.clone(),
+            first_read_started.clone(),
+            network_back.clone(),
+            home.renewal.clone(),
+        ));
+        // A guest has no calendar in the org it visits: the home org keeps the Outlook calendar.
+        if guest_tenant.is_none() {
+            tasks.spawn(calendar_loop(
+                home.account.clone(),
+                home.session.clone(),
+                store,
+                events.clone(),
+            ));
+        }
+        let open_guest = guest_tenant.map(|tenant| (tenant, home.session.clone()));
+        tasks.spawn(presence_resubscribe_loop(engine.clone()));
+        refresh_loop(
+            engine,
+            home.refusal,
+            events,
+            nudges,
+            open_guest,
+            live_refused,
+            live,
+            first_read_started,
+            network_back,
+            home.renewal,
+        )
+        .await;
+    }
 }
 
 /// Runs a reconnect asked for by the UI: token waits may start again at once, the chat list
@@ -533,18 +711,14 @@ async fn msal_key_loop(session: Session) {
 }
 
 /// Fetches the account's organizations once per start, retried a few times while sign-in settles,
-/// and keeps every org that is not open live for notifications.
-/// `refused_org` was left because its sign-in failed: its token searches would reload the shared Teams tab
-/// on every retry, so it gets no watch until the user opens it again.
-async fn org_list(
-    home: Session,
-    open_guest: Option<String>,
-    refused_org: Option<String>,
-    events: EventSender,
-) {
+/// and keeps every guest org that has not been open live for notifications. An org left because
+/// its sign-in failed gets no watch either: its token searches would reload the shared Teams tab
+/// on every retry.
+async fn org_list(home: Session, watches: OrgWatches, events: EventSender) {
     for _ in 0..ORG_LIST_ATTEMPTS {
         match chatsvc::list_tenants(&home).await {
             Ok(tenants) => {
+                let own_ids = crate::org_watch::own_ids(&home, &tenants).await;
                 let mut orgs = Vec::with_capacity(tenants.len());
                 for tenant in tenants {
                     let org = app_base::orgs::Org {
@@ -552,22 +726,17 @@ async fn org_list(
                         name: tenant.name,
                         guest: tenant.guest,
                     };
-                    let open = match &open_guest {
-                        Some(open) => *open == org.id,
-                        None => !org.guest,
-                    };
-                    if !open && refused_org.as_deref() != Some(org.id.as_str()) {
-                        let session = if org.guest {
-                            home.in_tenant(&org.id)
-                        } else {
-                            home.clone()
-                        };
-                        tokio::spawn(crate::org_watch::watch(
-                            session,
-                            org.clone(),
-                            tenant.user_id,
-                            events.clone(),
-                        ));
+                    if org.guest {
+                        watches.start(
+                            &org.id,
+                            crate::org_watch::watch(
+                                home.in_tenant(&org.id),
+                                org.clone(),
+                                tenant.user_id,
+                                own_ids.clone(),
+                                events.clone(),
+                            ),
+                        );
                     }
                     orgs.push(org);
                 }
@@ -656,29 +825,35 @@ async fn refresh_loop(
     live: Arc<AtomicBool>,
     first_read_started: Arc<AtomicBool>,
     network_back: Arc<Notify>,
+    renewal: Arc<RenewalWait>,
 ) {
     let mut interval = tokio::time::interval(SYNC_TICK);
     let mut sync_failing = false;
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut forwards_healing = false;
     let mut clock = SyncClock::default();
+    let mut pending_resync: Option<Resync> = None;
     loop {
-        let resync = tokio::select! {
-            _ = interval.tick() => {
-                let Some(resync) = clock.due(live.load(Ordering::SeqCst), Instant::now()) else {
-                    continue;
-                };
-                resync
-            }
-            nudge = nudges.recv() => {
-                let Some(mut resync) = nudge else {
-                    return;
-                };
-                tokio::time::sleep(REFRESH_SETTLE).await;
-                while let Ok(more) = nudges.try_recv() {
-                    resync = resync.max(more);
+        let resync = if let Some(resync) = pending_resync.take() {
+            resync
+        } else {
+            tokio::select! {
+                _ = interval.tick() => {
+                    let Some(resync) = clock.due(live.load(Ordering::SeqCst), Instant::now()) else {
+                        continue;
+                    };
+                    resync
                 }
-                resync
+                nudge = nudges.recv() => {
+                    let Some(mut resync) = nudge else {
+                        return;
+                    };
+                    tokio::time::sleep(REFRESH_SETTLE).await;
+                    while let Ok(more) = nudges.try_recv() {
+                        resync = resync.max(more);
+                    }
+                    resync
+                }
             }
         };
         let started = Instant::now();
@@ -709,6 +884,7 @@ async fn refresh_loop(
                 // needs.
                 let _ = events.send(BackendEvent::Connection(connection_after_sync(
                     live_refused.load(Ordering::SeqCst),
+                    &renewal,
                 )));
                 let _ = events.send(BackendEvent::Synced(Utc::now()));
                 if resync == Resync::Chats {
@@ -736,14 +912,25 @@ async fn refresh_loop(
                     tokio::time::sleep(CONNECT_RETRY).await;
                     continue;
                 }
-                let state = classify_core_error(&error);
+                let state = core_error_state(&error, &renewal);
                 let switch = matches!(state, ConnectionState::UnsupportedAccount);
                 let wait = retry_after(&state);
                 let _ = events.send(BackendEvent::Connection(state));
                 if switch {
                     refuse_consumer_token(&refusal, &events).await;
                 }
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    nudge = nudges.recv() => {
+                        let Some(mut resync) = nudge else {
+                            return;
+                        };
+                        while let Ok(more) = nudges.try_recv() {
+                            resync = resync.max(more);
+                        }
+                        pending_resync = Some(resync);
+                    }
+                }
             }
         }
     }
@@ -763,6 +950,7 @@ async fn realtime_loop(
     live: Arc<AtomicBool>,
     first_read_started: Arc<AtomicBool>,
     network_back: Arc<Notify>,
+    renewal: Arc<RenewalWait>,
 ) {
     let mut gap = LiveGap::default();
     let mut failed_starts = 0u32;
@@ -780,6 +968,8 @@ async fn realtime_loop(
         }
         match start {
             Ok(mut realtime) => {
+                // A live connection needs a fresh chat token: the session works.
+                renewal.renewed();
                 let started = tokio::time::Instant::now();
                 let mut proven = false;
                 // Signed in again: sync now, so the app shows itself online without waiting.
@@ -898,11 +1088,16 @@ async fn realtime_loop(
                     realtime_retry(failed_starts).as_secs()
                 ));
                 // Microsoft refused the session's renewal: retrying every few seconds cannot heal
-                // it, a sign-in can, so the app asks for one (#297). A guest org's refusal has its
-                // own path in the sync loop. Any other failure clears the mark.
+                // it, a sign-in can, so the app asks for one (#297). An expired Teams session
+                // first waits for Teams to renew it. A guest org's refusal has its own path in
+                // the sync loop. Any other failure clears the mark.
                 live_refused.store(refused, Ordering::SeqCst);
                 if refused {
-                    let _ = events.send(BackendEvent::Connection(ConnectionState::LoginRequired));
+                    let state = match &error {
+                        chatsvc::Error::Session(inner) => session_error_state(inner, &renewal),
+                        _ => ConnectionState::LoginRequired,
+                    };
+                    let _ = events.send(BackendEvent::Connection(state));
                 }
                 if session::is_consumer_token_refused(&error.to_string()) {
                     let _ = events.send(BackendEvent::Connection(
@@ -1471,6 +1666,19 @@ mod tests {
     }
 
     #[test]
+    fn an_opened_org_stops_its_watch_and_gets_no_new_one() {
+        let _runtime = crate::runtime::handle().enter();
+        let watches = OrgWatches::default();
+        let running = |watches: &OrgWatches| watches.0.lock().unwrap().running.contains_key("a");
+        watches.start("a", std::future::pending());
+        assert!(running(&watches));
+        watches.opened("a");
+        assert!(!running(&watches));
+        watches.start("a", std::future::pending());
+        assert!(!running(&watches));
+    }
+
+    #[test]
     fn a_refused_live_start_asks_for_sign_in_until_live_works_again() {
         let refused = chatsvc::Error::Session(session::Error::NoFreshToken {
             scope: "s".into(),
@@ -1487,8 +1695,46 @@ mod tests {
         assert!(!live_start_refused(&chatsvc::Error::UnexpectedAnswer(
             "x".into()
         )));
-        assert_eq!(connection_after_sync(true), ConnectionState::LoginRequired);
-        assert_eq!(connection_after_sync(false), ConnectionState::Online);
+        let renewal = RenewalWait::default();
+        assert_eq!(
+            connection_after_sync(true, &renewal),
+            ConnectionState::LoginRequired
+        );
+        assert_eq!(
+            connection_after_sync(false, &renewal),
+            ConnectionState::Online
+        );
+    }
+
+    #[test]
+    fn an_expired_teams_session_waits_but_a_refusal_asks_to_sign_in() {
+        let renewal = RenewalWait::default();
+        let error = |detail: &str| session::Error::NoFreshToken {
+            scope: "s".into(),
+            detail: detail.into(),
+        };
+        let mfa = error(" (token refresh failed in teams: invalid_grant: AADSTS50076: MFA)");
+        assert_eq!(
+            session_error_state(&mfa, &renewal),
+            ConnectionState::LoginRequired
+        );
+        let expired = error(
+            " (token refresh failed in teams: interaction_required: Teams web asks to sign in again)",
+        );
+        assert_eq!(
+            session_error_state(&expired, &renewal),
+            ConnectionState::Connecting
+        );
+        let core = teams_core::Error::Graph(graph::Error::Session(expired));
+        assert_eq!(
+            core_error_state(&core, &renewal),
+            ConnectionState::Connecting
+        );
+        // Live updates refused while the session expired: the sync keeps waiting too.
+        assert_eq!(
+            connection_after_sync(true, &renewal),
+            ConnectionState::Connecting
+        );
     }
 
     #[test]

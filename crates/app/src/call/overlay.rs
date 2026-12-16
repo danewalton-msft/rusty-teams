@@ -52,6 +52,7 @@ struct Placed {
     handle: AnyWindowHandle,
     native: Option<NativeHandle>,
     rect: Option<ScreenRect>,
+    #[cfg(windows)]
     retry: Option<ScreenRect>,
     anchor: Option<NativeHandle>,
     visible: bool,
@@ -251,6 +252,11 @@ impl CallWindows {
 
     pub fn app(&self) -> &Entity<AppState> {
         &self.app
+    }
+
+    /// The call windows show the call of the org that holds it.
+    pub fn follow(&mut self, app: &Entity<AppState>) {
+        self.app = app.clone();
     }
 
     pub fn pinned(&self) -> bool {
@@ -872,6 +878,7 @@ impl CallWindows {
                     handle,
                     native,
                     rect: None,
+                    #[cfg(windows)]
                     retry: None,
                     anchor: None,
                     visible: true,

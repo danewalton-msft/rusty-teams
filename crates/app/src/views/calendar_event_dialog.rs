@@ -20,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_state::AppState;
-use crate::call::week_grid::is_effective_all_day;
+use crate::call::week_grid::{all_day_dates, is_effective_all_day};
 use crate::i18n::{tr, tr_args};
 use crate::theme::{self, ElevatedSurface as _};
 use crate::views::avatar::person_avatar;
@@ -329,9 +329,12 @@ impl EventPeek {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_expand(cx)))
     }
 
-    /// Google-only: which calendar owns the event.
+    /// Google and the other Outlook calendars: which calendar owns the event.
     fn calendar_row(&self) -> Option<Div> {
-        if self.event.source != CalendarSource::Google {
+        if !matches!(
+            self.event.source,
+            CalendarSource::Google | CalendarSource::OutlookOther
+        ) {
             return None;
         }
         let name = self
@@ -746,7 +749,8 @@ impl EventPeek {
             .gap(px(8.))
             .items_center()
             .children(self.rsvp_menu(cx))
-            .child(self.more_button(cx))
+            // Read-only calendars have nothing to delete.
+            .children((!self.event.source.is_read_only()).then(|| self.more_button(cx)))
             .child(div().flex_1())
             .children(self.google_action_buttons())
             .children(self.join_chat_buttons(cx))
@@ -973,7 +977,9 @@ impl EventPeek {
     }
 
     fn can_rsvp(&self) -> bool {
-        self.event.response != ResponseType::Organizer && self.event.organizer_name.is_some()
+        !self.event.source.is_read_only()
+            && self.event.response != ResponseType::Organizer
+            && self.event.organizer_name.is_some()
     }
 
     /// Outlook-only: Graph RSVP supports sendResponse + comment. Google does not.
@@ -995,11 +1001,23 @@ impl EventPeek {
         controls
     }
 
-    /// The overflow menu with Delete.
+    /// The overflow menu with Forward (occurrence and series, as Teams) and Delete.
     fn more_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let peek = cx.entity();
         let delete_state = self.state.clone();
         let delete_key = self.event.object_id.clone();
+        let forwards: Vec<(&'static str, bool)> = if !crate::call::can_forward(&self.event) {
+            Vec::new()
+        } else if self.event.series_master_id.is_some() {
+            vec![
+                ("calendar.peek.forward_occurrence", false),
+                ("calendar.peek.forward_series", true),
+            ]
+        } else {
+            vec![("calendar.peek.forward", false)]
+        };
+        let forward_state = self.state.clone();
+        let forward_event = self.event.clone();
         Button::new("calendar-peek-more")
             .ghost()
             .icon(IconName::Ellipsis)
@@ -1007,6 +1025,25 @@ impl EventPeek {
                 let delete_state = delete_state.clone();
                 let delete_key = delete_key.clone();
                 let delete_peek = peek.clone();
+                let menu = forwards.iter().fold(menu, |menu, (label, series)| {
+                    let (state, event, series) =
+                        (forward_state.clone(), forward_event.clone(), *series);
+                    let forward_peek = peek.clone();
+                    menu.item(
+                        PopupMenuItem::new(tr(label))
+                            .icon(IconName::Forward)
+                            .on_click(move |_, window, cx| {
+                                forward_peek.update(cx, |peek, cx| peek.close(cx));
+                                super::forward_meeting_dialog::open_forward_meeting(
+                                    state.clone(),
+                                    event.clone(),
+                                    series,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    )
+                });
                 menu.item(
                     PopupMenuItem::new(tr("common.delete"))
                         .icon(IconName::Trash)
@@ -1222,7 +1259,7 @@ fn peek_when_label(event: &CalendarEvent) -> String {
                 app_base::format::date_label(date)
             )
         };
-        let (start, end) = (start.date_naive(), end.date_naive());
+        let (start, end) = all_day_dates(event, *start.offset());
         if end > start + chrono::Duration::days(1) {
             return format!(
                 "{} · {} - {}",
