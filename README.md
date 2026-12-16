@@ -233,6 +233,32 @@ cargo run --release -p app
 
 `cargo run -p app -- --demo` starts with demo data and no account.
 
+### Build on another Linux machine
+
+From your local checkout, push your branch, then run:
+
+```bash
+scripts/install-linux-remote.sh dev /workspace/repos/rusty-teams
+```
+
+Replace `dev` with your SSH host and the path with its existing checkout. The
+remote checkout's `origin` must point to your fork, and the machine needs the
+Linux build dependencies listed below. Both machines need the same CPU
+architecture and compatible Linux libraries (using the same Ubuntu release is
+recommended).
+
+The script fetches your branch and builds exactly your local HEAD commit, not
+uncommitted changes. It refuses a dirty remote checkout and leaves it at that
+commit in detached-HEAD mode. Use a checkout dedicated to builds; its build cache
+is kept for next time.
+
+Only the finished binary is downloaded. The script checks its local library
+dependencies, then replaces `~/.local/share/rusty-teams/teams`. Your existing
+launchers, including Rusty Teams (Edge), stay unchanged. A failed build or
+download leaves the installed app untouched. Quit the app, including its tray
+icon, then reopen it from your launcher. This does not create a launcher on a
+fresh install.
+
 <details>
 <summary><b>Build dependencies and scripts</b></summary>
 
