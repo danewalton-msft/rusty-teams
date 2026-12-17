@@ -162,7 +162,7 @@ impl ParkHost for browser::Browser {
 /// A browser at `--endpoint` that the app does not run.
 struct EndpointBrowser {
     endpoint: String,
-    transport: session::CdpTransport,
+    transport: Arc<session::CdpTransport>,
 }
 
 impl ParkHost for EndpointBrowser {
@@ -242,12 +242,13 @@ impl session::Transport for ParkingTransport {
 pub fn endpoint_transport(endpoint: &str) -> Arc<dyn session::Transport> {
     let endpoint = endpoint.trim_end_matches('/');
     let park = ParkClock::new();
+    let transport = Arc::new(session::CdpTransport::new(endpoint));
     let host = EndpointBrowser {
         endpoint: endpoint.to_owned(),
-        transport: session::CdpTransport::new(endpoint),
+        transport: transport.clone(),
     };
     log::info!("--park-tab: the Teams tab of the --endpoint browser parks when not in use");
-    spawn(park.clone(), host, endpoint, || false);
+    spawn(park.clone(), host, transport, || false);
     Arc::new(ParkingTransport {
         inner: session::CdpTransport::new(endpoint),
         park,
@@ -257,10 +258,9 @@ pub fn endpoint_transport(endpoint: &str) -> Arc<dyn session::Transport> {
 pub fn spawn(
     clock: Arc<ParkClock>,
     host: impl ParkHost,
-    endpoint: &str,
+    transport: Arc<dyn session::Transport>,
     on_guest_tenant: impl Fn() -> bool + Send + 'static,
 ) {
-    let transport = session::CdpTransport::new(endpoint);
     app_base::runtime::handle().spawn(async move {
         while !clock.given_up() {
             tokio::time::sleep(PARK_POLL).await;
@@ -273,7 +273,7 @@ pub fn spawn(
                 continue;
             }
             let attempt = clock.mark_use();
-            let landed = match park(&host, &transport, &clock, attempt).await {
+            let landed = match park(&host, transport.as_ref(), &clock, attempt).await {
                 Attempt::Inconclusive => continue,
                 Attempt::Landed => {
                     log::info!("Teams tab parked");
@@ -313,7 +313,7 @@ enum Attempt {
 
 async fn park(
     host: &impl ParkHost,
-    transport: &session::CdpTransport,
+    transport: &dyn session::Transport,
     clock: &ParkClock,
     attempt: u64,
 ) -> Attempt {
