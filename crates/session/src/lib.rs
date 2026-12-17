@@ -24,7 +24,9 @@ pub use events::{TabChannel, TabCommand, TabControl, TabEvent, TabEvents};
 pub use http::list_targets;
 pub use native::ensure_crypto_provider;
 pub use page_script::token_acquirer_script;
-pub use personal_account::is_consumer_token_refused;
+pub use personal_account::{
+    OS_SSO_TOOK_PERSONAL_ACCOUNT, is_consumer_token_refused, is_personal_terms_page,
+};
 pub use request::{
     ApiResponse, AugloopExchange, AugloopStage, BodyToken, Method, Request, SignalrExchange,
 };

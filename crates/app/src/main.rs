@@ -11,6 +11,7 @@ pub mod agents;
 #[cfg(target_os = "macos")]
 mod app_menu;
 pub mod call;
+mod http_identity;
 mod i18n;
 mod inline_video;
 #[cfg(test)]
@@ -56,7 +57,6 @@ use views::shell::{OpenTarget, Startup, bind_keys};
 
 const LINUX_APP_ID: &str = "rusty-teams";
 const VERSION_MARKER: &str = concat!("teams-build:", env!("TEAMS_BUILD_VERSION"));
-const HTTP_USER_AGENT: &str = "teams-linux";
 const WINDOW_WIDTH: f32 = 1240.;
 const WINDOW_HEIGHT: f32 = 820.;
 const WINDOW_MIN_WIDTH: f32 = 640.;
@@ -281,6 +281,9 @@ fn main() {
         }
         sign_out_notice = sign_out::finish_pending(&account);
     }
+    if !arguments.demo {
+        views::image_viewer::remove_opened_pictures(&account, arguments.database.as_deref());
+    }
     #[cfg(any(windows, target_os = "linux"))]
     updater::clean_up_old_binary();
     let mut session = AccountSession::open(account, &arguments);
@@ -328,7 +331,8 @@ fn main() {
             .into_owned(),
     );
     let mut application = Application::with_platform(platform);
-    if let Ok(http_client) = reqwest_client::ReqwestClient::user_agent(HTTP_USER_AGENT) {
+    let user_agent = http_identity::user_agent(std::env::consts::OS);
+    if let Ok(http_client) = reqwest_client::ReqwestClient::user_agent(&user_agent) {
         application = application.with_http_client(Arc::new(http_client));
     }
     // A Dock click with no window open reopens the main window closed into the tray.
