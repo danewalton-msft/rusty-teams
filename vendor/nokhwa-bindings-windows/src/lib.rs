@@ -38,12 +38,75 @@ fn rounded_rate(ratio: u64) -> u32 {
     ((numerator + denominator / 2) / denominator) as u32
 }
 
+/// rusty-teams patch: the system's mask, if it is complete and covers the whole frame.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn whole_frame_mask(
+    cells: &[u8],
+    (width, height): (i32, i32),
+    [left, top, right, bottom]: [i32; 4],
+    (frame_width, frame_height): (u32, u32),
+) -> Option<nokhwa_core::buffer::PersonMask> {
+    let (width, height) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    let count = width.checked_mul(height).filter(|&count| count > 0)?;
+    let near = |edge: i32, wanted: u32| {
+        (i64::from(edge) - i64::from(wanted)).unsigned_abs() <= u64::from(frame_width / 64)
+    };
+    if !(near(left, 0) && near(top, 0) && near(right, frame_width) && near(bottom, frame_height)) {
+        return None;
+    }
+    Some(nokhwa_core::buffer::PersonMask {
+        width,
+        height,
+        cells: cells.get(..count)?.to_vec(),
+    })
+}
+
+// rusty-teams patch: return the activation object itself, never an index into
+// a second enumeration that may have changed after a hotplug.
+fn find_device<T, D, E>(
+    devices: Vec<T>,
+    mut matching_descriptor: impl FnMut(&T) -> Result<Option<D>, E>,
+) -> Result<Option<(T, D)>, E> {
+    for device in devices {
+        if let Some(descriptor) = matching_descriptor(&device)? {
+            return Ok(Some((device, descriptor)));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::rounded_rate;
 
+    #[test]
+    fn a_shifted_link_activates_the_matching_object_or_nothing() {
+        let select = |devices| {
+            super::find_device(devices, |link: &&str| {
+                Ok::<_, ()>((*link == "B").then_some("Camera B"))
+            })
+            .unwrap()
+        };
+        assert_eq!(select(vec!["A", "B", "C"]), Some(("B", "Camera B")));
+        assert_eq!(select(vec!["B", "C"]), Some(("B", "Camera B")));
+        assert_eq!(select(vec!["A", "C"]), None);
+    }
+
     fn ratio(numerator: u64, denominator: u64) -> u64 {
         (numerator << 32) | denominator
+    }
+
+    #[test]
+    fn a_system_mask_counts_only_when_it_is_complete_and_covers_the_frame() {
+        let cells = [255u8; 8];
+        let mask = |size, area| super::whole_frame_mask(&cells, size, area, (1280, 720));
+        let full = [0, 0, 1280, 720];
+        assert_eq!(mask((4, 2), full).unwrap().cells.len(), 8);
+        assert!(mask((4, 2), [0, 0, 1279, 719]).is_some());
+        assert!(mask((4, 3), full).is_none(), "cells missing");
+        assert!(mask((0, 2), full).is_none());
+        assert!(mask((-4, 2), full).is_none());
+        assert!(mask((4, 2), [320, 0, 960, 720]).is_none(), "only the middle");
     }
 
     #[test]
@@ -64,18 +127,15 @@ pub mod wmf {
     use nokhwa_core::types::{
         ApiBackend, CameraControl, CameraFormat, CameraIndex, CameraInfo, ControlValueDescription,
         ControlValueSetter, FrameFormat, KnownCameraControl, KnownCameraControlFlag, Resolution,
+        PERSON_MASK_CONTROL,
     };
-    use once_cell::sync::Lazy;
+    use nokhwa_core::buffer::PersonMask;
+    use once_cell::sync::OnceCell;
     use std::ffi::c_void;
     use std::{
         borrow::Cow,
         cell::Cell,
-        mem::{ManuallyDrop, MaybeUninit},
-        slice::from_raw_parts,
-        sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-            Arc,
-        },
+        mem::MaybeUninit,
         time::Duration,
     };
     use windows::Win32::Media::DirectShow::{CameraControl_Flags_Auto, CameraControl_Flags_Manual};
@@ -84,7 +144,7 @@ pub mod wmf {
         MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     };
     use windows::{
-        core::{Interface, GUID, PWSTR},
+        core::{IUnknown, Interface, GUID, PWSTR},
         Win32::{
             Media::{
                 DirectShow::{
@@ -95,28 +155,28 @@ pub mod wmf {
                     VideoProcAmp_Gamma, VideoProcAmp_Hue, VideoProcAmp_Saturation,
                     VideoProcAmp_Sharpness, VideoProcAmp_WhiteBalance,
                 },
-                KernelStreaming::GUID_NULL,
+                KernelStreaming::{
+                    GUID_NULL, KSCAMERA_EXTENDEDPROP_BACKGROUNDSEGMENTATION_MASK,
+                    KSCAMERA_METADATA_BACKGROUNDSEGMENTATIONMASK,
+                    KSPROPERTY_CAMERACONTROL_EXTENDED_BACKGROUNDSEGMENTATION,
+                },
                 MediaFoundation::{
-                    IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
+                    IMFActivate, IMFAttributes, IMFExtendedCameraControl,
+                    IMFExtendedCameraController, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
                     MFCreateAttributes, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
                     MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_API_VERSION,
                     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
                     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
                     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_FRAME_RATE,
                     MF_MT_FRAME_SIZE,
-                    MF_MT_SUBTYPE, MF_READWRITE_DISABLE_CONVERTERS,
+                    MF_MT_SUBTYPE, MF_READWRITE_DISABLE_CONVERTERS, MFGetService,
+                    MFSampleExtension_CaptureMetadata, MF_CAPTURE_ENGINE_MEDIASOURCE,
+                    MF_CAPTURE_METADATA_FRAME_BACKGROUND_MASK,
                 },
             },
-            System::Com::{CoInitializeEx, CoUninitialize, COINIT},
+            System::Com::{CoIncrementMTAUsage, CoTaskMemFree},
         },
     };
-
-    static INITIALIZED: Lazy<Arc<AtomicBool>> = Lazy::new(|| Arc::new(AtomicBool::new(false)));
-    static CAMERA_REFCNT: Lazy<Arc<AtomicUsize>> = Lazy::new(|| Arc::new(AtomicUsize::new(0)));
-
-    // See: https://stackoverflow.com/questions/80160/what-does-coinit-speed-over-memory-do
-    const CO_INIT_APARTMENT_THREADED: COINIT = COINIT(0x2);
-    const CO_INIT_DISABLE_OLE1DDE: COINIT = COINIT(0x4);
 
     // See: https://gix.github.io/media-types/#major-types
     const MF_VIDEO_FORMAT_YUY2: GUID = GUID::from_values(
@@ -211,50 +271,55 @@ pub mod wmf {
         unsafe { media_type.GetUINT64(&MF_MT_FRAME_RATE) }.map_or(0, crate::rounded_rate)
     }
 
-    pub fn initialize_mf() -> Result<(), NokhwaError> {
-        if !(INITIALIZED.load(Ordering::SeqCst)) {
-            if let Err(why) = unsafe {
-                CoInitializeEx(None, CO_INIT_APARTMENT_THREADED | CO_INIT_DISABLE_OLE1DDE).ok()
-            } {
-                return Err(NokhwaError::InitializeError {
-                    backend: ApiBackend::MediaFoundation,
-                    error: why.to_string(),
-                });
-            }
+    /// rusty-teams patch: Media Foundation is in use while this lives. `MFStartup` and `MFShutdown`
+    /// count, so every camera and every listing holds its own session. Upstream kept one flag and
+    /// its own camera count: closing one camera could shut Media Foundation down while another
+    /// was being opened.
+    struct MfSession;
 
-            if let Err(why) = unsafe { MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET) } {
-                unsafe {
-                    CoUninitialize();
-                }
-                return Err(NokhwaError::InitializeError {
-                    backend: ApiBackend::MediaFoundation,
-                    error: why.to_string(),
-                });
-            }
-            INITIALIZED.store(true, Ordering::SeqCst);
+    impl MfSession {
+        fn start() -> Result<Self, NokhwaError> {
+            // Cameras are opened and closed on changing threads. Upstream initialised COM on the
+            // first one and uninitialised it on the last one. This keeps the multithreaded
+            // apartment for the whole process, for every thread that has no own one.
+            static COM: OnceCell<()> = OnceCell::new();
+            let failed = |why: windows::core::Error| NokhwaError::InitializeError {
+                backend: ApiBackend::MediaFoundation,
+                error: why.to_string(),
+            };
+            COM.get_or_try_init(|| unsafe { CoIncrementMTAUsage() }.map(|_| ()))
+                .map_err(failed)?;
+            unsafe { MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET) }.map_err(failed)?;
+            Ok(Self)
         }
-        Ok(())
     }
 
-    pub fn de_initialize_mf() -> Result<(), NokhwaError> {
-        if INITIALIZED.load(Ordering::SeqCst) {
+    impl Drop for MfSession {
+        fn drop(&mut self) {
+            let _ = unsafe { MFShutdown() };
+        }
+    }
+
+    /// rusty-teams patch: an activated camera. It stays reserved until it is shut down, releasing
+    /// the references is not enough. Upstream skipped that when opening failed after the
+    /// activation.
+    struct CameraSource {
+        activate: IMFActivate,
+        source: IMFMediaSource,
+    }
+
+    impl Drop for CameraSource {
+        fn drop(&mut self) {
+            // The source reader may have shut the source down already, then these only return an
+            // error.
             unsafe {
-                if let Err(why) = MFShutdown() {
-                    return Err(NokhwaError::ShutdownError {
-                        backend: ApiBackend::MediaFoundation,
-                        error: why.to_string(),
-                    });
-                }
-                CoUninitialize();
-                INITIALIZED.store(false, Ordering::SeqCst);
+                let _ = self.source.Shutdown();
+                let _ = self.activate.ShutdownObject();
             }
         }
-        Ok(())
     }
 
-    fn query_activate_pointers() -> Result<Vec<IMFActivate>, NokhwaError> {
-        initialize_mf()?;
-
+    fn query_activate_pointers(_session: &MfSession) -> Result<Vec<IMFActivate>, NokhwaError> {
         let mut attributes: Option<IMFAttributes> = None;
         if let Err(why) = unsafe { MFCreateAttributes(&mut attributes, 1) } {
             return Err(NokhwaError::GetPropertyError {
@@ -290,29 +355,26 @@ pub mod wmf {
         };
 
         let mut count: u32 = 0;
-        let mut unused_mf_activate: MaybeUninit<*mut Option<IMFActivate>> = MaybeUninit::uninit();
+        let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
 
-        if let Err(why) =
-            unsafe { MFEnumDeviceSources(&attributes, unused_mf_activate.as_mut_ptr(), &mut count) }
-        {
+        if let Err(why) = unsafe { MFEnumDeviceSources(&attributes, &mut activates, &mut count) } {
             return Err(NokhwaError::StructureError {
                 structure: "MFEnumDeviceSources".to_string(),
                 error: why.to_string(),
             });
         }
 
+        // rusty-teams patch: the caller owns the array and each reference in it. Upstream cloned
+        // the references and leaked both.
         let mut device_list = vec![];
-        if count == 0 {
-            return Ok(device_list);
-        }
-
-        unsafe { from_raw_parts(unused_mf_activate.assume_init(), count as usize) }
-            .iter()
-            .for_each(|pointer| {
-                if let Some(imf_activate) = pointer {
-                    device_list.push(imf_activate.clone());
+        if !activates.is_null() {
+            unsafe {
+                for index in 0..count as usize {
+                    device_list.extend(activates.add(index).read());
                 }
-            });
+                CoTaskMemFree(Some(activates.cast::<c_void>().cast_const()));
+            }
+        }
 
         Ok(device_list)
     }
@@ -391,9 +453,10 @@ pub mod wmf {
     }
 
     pub fn query_media_foundation_descriptors() -> Result<Vec<CameraInfo>, NokhwaError> {
+        let session = MfSession::start()?;
         let mut device_list = vec![];
 
-        for (index, activate_ptr) in query_activate_pointers()?.into_iter().enumerate() {
+        for (index, activate_ptr) in query_activate_pointers(&session)?.into_iter().enumerate() {
             device_list.push(activate_to_descriptors(
                 CameraIndex::Index(index as u32),
                 &activate_ptr,
@@ -444,123 +507,194 @@ pub mod wmf {
         Some(control_id)
     }
 
+    // rusty-teams patch: Windows Studio Effects computes a person mask on the NPU and hands it out
+    // with the frame it belongs to.
+    struct SystemMask {
+        control: IMFExtendedCameraControl,
+        /// What the user chose in the Windows camera settings, for instance the system blur.
+        before: u64,
+        on: bool,
+    }
+
+    impl SystemMask {
+        fn of(source: &IMFMediaSource) -> Option<Self> {
+            let mut controller = std::ptr::null_mut();
+            let control = unsafe {
+                MFGetService(
+                    source,
+                    &GUID_NULL,
+                    &IMFExtendedCameraController::IID,
+                    &mut controller,
+                )
+                .ok()?;
+                IMFExtendedCameraController::from_raw(controller)
+                    .GetExtendedCameraControl(
+                        MF_CAPTURE_ENGINE_MEDIASOURCE.0,
+                        KSPROPERTY_CAMERACONTROL_EXTENDED_BACKGROUNDSEGMENTATION.0 as u32,
+                    )
+                    .ok()?
+            };
+            let offers = unsafe { control.GetCapabilities() };
+            (offers & KSCAMERA_EXTENDEDPROP_BACKGROUNDSEGMENTATION_MASK != 0).then(|| Self {
+                before: unsafe { control.GetFlags() },
+                control,
+                on: false,
+            })
+        }
+
+        fn set(&mut self, on: bool) -> windows::core::Result<()> {
+            let flags = if on {
+                KSCAMERA_EXTENDEDPROP_BACKGROUNDSEGMENTATION_MASK
+            } else {
+                self.before
+            };
+            unsafe {
+                self.control.SetFlags(flags)?;
+                self.control.CommitSettings()?;
+            }
+            self.on = on;
+            Ok(())
+        }
+    }
+
+    fn person_mask(sample: &IMFSample, format: &CameraFormat) -> Option<PersonMask> {
+        let blob = unsafe {
+            let metadata: IUnknown = sample.GetUnknown(&MFSampleExtension_CaptureMetadata).ok()?;
+            let metadata: IMFAttributes = metadata.cast().ok()?;
+            let (mut data, mut length) = (std::ptr::null_mut(), 0);
+            metadata
+                .GetAllocatedBlob(
+                    &MF_CAPTURE_METADATA_FRAME_BACKGROUND_MASK,
+                    &mut data,
+                    &mut length,
+                )
+                .ok()?;
+            let blob = std::slice::from_raw_parts(data, length as usize).to_vec();
+            CoTaskMemFree(Some(data.cast()));
+            blob
+        };
+        if blob.len() < std::mem::size_of::<KSCAMERA_METADATA_BACKGROUNDSEGMENTATIONMASK>() {
+            return None;
+        }
+        let header = unsafe {
+            blob.as_ptr()
+                .cast::<KSCAMERA_METADATA_BACKGROUNDSEGMENTATIONMASK>()
+                .read_unaligned()
+        };
+        let covered = header.MaskCoverageBoundingBox;
+        super::whole_frame_mask(
+            &blob[std::mem::offset_of!(KSCAMERA_METADATA_BACKGROUNDSEGMENTATIONMASK, MaskData)..],
+            (header.MaskResolution.cx, header.MaskResolution.cy),
+            [covered.left, covered.top, covered.right, covered.bottom],
+            (format.width(), format.height()),
+        )
+    }
+
     pub struct MediaFoundationDevice {
         is_open: Cell<bool>,
         device_specifier: CameraInfo,
         device_format: CameraFormat,
-        // rusty-teams patch: released in `drop`, before Media Foundation shuts down.
-        source_reader: ManuallyDrop<IMFSourceReader>,
+        // rusty-teams patch: the system mask, released before the camera shuts down.
+        system_mask: Option<SystemMask>,
+        last_mask: Option<PersonMask>,
+        source_reader: IMFSourceReader,
         /// Wallclock instant captured when the stream was started.
         /// MF sample timestamps are relative to stream start, so
         /// `stream_epoch + sample_time` gives us an absolute wallclock.
         stream_epoch: Option<Duration>,
         // rusty-teams patch: the reader reported an error or the end of the stream.
         stream_ended: bool,
+        // rusty-teams patch: fields drop in this order, so the reader above goes first, then the
+        // camera is shut down, then Media Foundation.
+        _camera: CameraSource,
+        _session: MfSession,
     }
 
     impl MediaFoundationDevice {
         pub fn new(index: CameraIndex) -> Result<Self, NokhwaError> {
-            initialize_mf()?;
-            match index {
+            // rusty-teams patch: declared first, so it also ends last when opening fails.
+            let session = MfSession::start()?;
+            let devices = query_activate_pointers(&session)?;
+            let missing = || NokhwaError::OpenDeviceError(index.to_string(), "No device".into());
+            let (activate, device_descriptor) = match &index {
                 CameraIndex::Index(i) => {
-                    let (media_source, device_descriptor) =
-                        match query_activate_pointers()?.into_iter().nth(i as usize) {
-                            Some(activate) => {
-                                match unsafe { activate.ActivateObject::<IMFMediaSource>() } {
-                                    Ok(media_source) => {
-                                        (media_source, activate_to_descriptors(index, &activate)?)
-                                    }
-                                    Err(why) => {
-                                        return Err(NokhwaError::OpenDeviceError(
-                                            index.to_string(),
-                                            why.to_string(),
-                                        ))
-                                    }
-                                }
-                            }
-                            None => {
-                                return Err(NokhwaError::OpenDeviceError(
-                                    index.to_string(),
-                                    "No device".to_string(),
-                                ))
-                            }
-                        };
+                    let device = devices.into_iter().nth(*i as usize).ok_or_else(missing)?;
+                    let descriptor = activate_to_descriptors(index.clone(), &device)?;
+                    (device, descriptor)
+                }
+                CameraIndex::String(link) => super::find_device(devices, |device| {
+                    let descriptor = activate_to_descriptors(index.clone(), device)?;
+                    Ok::<_, NokhwaError>(
+                        descriptor
+                            .misc()
+                            .eq_ignore_ascii_case(link)
+                            .then_some(descriptor),
+                    )
+                })?
+                .ok_or_else(missing)?,
+            };
+            let source = unsafe { activate.ActivateObject::<IMFMediaSource>() }
+                .map_err(|why| NokhwaError::OpenDeviceError(index.to_string(), why.to_string()))?;
+            let camera = CameraSource { activate, source };
 
-                    let source_reader_attr = {
-                        let attr = match {
-                            let mut attr: Option<IMFAttributes> = None;
+            let source_reader_attr = {
+                let attr = match {
+                    let mut attr: Option<IMFAttributes> = None;
 
-                            if let Err(why) = unsafe { MFCreateAttributes(&mut attr, 3) } {
-                                return Err(NokhwaError::StructureError {
-                                    structure: "MFCreateAttributes".to_string(),
-                                    error: why.to_string(),
-                                });
-                            }
-                            attr
-                        } {
-                            Some(imf_attr) => imf_attr,
-                            None => {
-                                return Err(NokhwaError::StructureError {
-                                    structure: "MFCreateAttributes".to_string(),
-                                    error: "Attributee Alloc Failure".to_string(),
-                                });
-                            }
-                        };
+                    if let Err(why) = unsafe { MFCreateAttributes(&mut attr, 3) } {
+                        return Err(NokhwaError::StructureError {
+                            structure: "MFCreateAttributes".to_string(),
+                            error: why.to_string(),
+                        });
+                    }
+                    attr
+                } {
+                    Some(imf_attr) => imf_attr,
+                    None => {
+                        return Err(NokhwaError::StructureError {
+                            structure: "MFCreateAttributes".to_string(),
+                            error: "Attributee Alloc Failure".to_string(),
+                        });
+                    }
+                };
 
-                        if let Err(why) = unsafe {
-                            attr.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, u32::from(true))
-                        } {
-                            return Err(NokhwaError::SetPropertyError {
-                                property: "MF_READWRITE_DISABLE_CONVERTERS".to_string(),
-                                value: u32::from(true).to_string(),
-                                error: why.to_string(),
-                            });
-                        }
+                if let Err(why) =
+                    unsafe { attr.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, u32::from(true)) }
+                {
+                    return Err(NokhwaError::SetPropertyError {
+                        property: "MF_READWRITE_DISABLE_CONVERTERS".to_string(),
+                        value: u32::from(true).to_string(),
+                        error: why.to_string(),
+                    });
+                }
 
-                        attr
-                    };
+                attr
+            };
 
-                    let source_reader = match unsafe {
-                        MFCreateSourceReaderFromMediaSource(&media_source, &source_reader_attr)
-                    } {
-                        Ok(sr) => sr,
-                        Err(why) => {
-                            return Err(NokhwaError::StructureError {
-                                structure: "MFCreateSourceReaderFromMediaSource".to_string(),
-                                error: why.to_string(),
-                            })
-                        }
-                    };
-
-                    // increment refcnt
-                    CAMERA_REFCNT.store(CAMERA_REFCNT.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
-
-                    Ok(MediaFoundationDevice {
-                        is_open: Cell::new(false),
-                        device_specifier: device_descriptor,
-                        device_format: CameraFormat::default(),
-                        source_reader: ManuallyDrop::new(source_reader),
-                        stream_epoch: None,
-                        stream_ended: false,
+            let source_reader = match unsafe {
+                MFCreateSourceReaderFromMediaSource(&camera.source, &source_reader_attr)
+            } {
+                Ok(sr) => sr,
+                Err(why) => {
+                    return Err(NokhwaError::StructureError {
+                        structure: "MFCreateSourceReaderFromMediaSource".to_string(),
+                        error: why.to_string(),
                     })
                 }
-                CameraIndex::String(s) => {
-                    let devicelist = query_media_foundation_descriptors()?;
-                    let mut id_eq = None;
+            };
 
-                    for mfdev in devicelist {
-                        if mfdev.misc() == s {
-                            id_eq = Some(mfdev.index().as_index()?);
-                            break;
-                        }
-                    }
-
-                    match id_eq {
-                        Some(index) => Self::new(CameraIndex::Index(index)),
-                        None => Err(NokhwaError::OpenDeviceError(s, "Not Found".to_string())),
-                    }
-                }
-            }
+            Ok(MediaFoundationDevice {
+                system_mask: SystemMask::of(&camera.source),
+                last_mask: None,
+                is_open: Cell::new(false),
+                device_specifier: device_descriptor,
+                device_format: CameraFormat::default(),
+                source_reader,
+                stream_epoch: None,
+                stream_ended: false,
+                _camera: camera,
+                _session: session,
+            })
         }
         //
         // pub fn with_string(unique_id: &[u16]) -> Result<Self, NokhwaError> {
@@ -838,6 +972,20 @@ pub mod wmf {
             control: KnownCameraControl,
             value: ControlValueSetter,
         ) -> Result<(), NokhwaError> {
+            // rusty-teams patch: see `SystemMask`.
+            if control == KnownCameraControl::Other(PERSON_MASK_CONTROL) {
+                let on = matches!(value, ControlValueSetter::Boolean(true));
+                let failed = |error: String| NokhwaError::SetPropertyError {
+                    property: "person mask".to_string(),
+                    value: on.to_string(),
+                    error,
+                };
+                self.last_mask = None;
+                return match &mut self.system_mask {
+                    Some(mask) => mask.set(on).map_err(|why| failed(why.to_string())),
+                    None => Err(failed("the camera has none".to_string())),
+                };
+            }
             let current_value = self.control(control)?;
 
             let camera_control = unsafe {
@@ -1159,6 +1307,13 @@ pub mod wmf {
                 }
             };
 
+            // rusty-teams patch: see `SystemMask`.
+            self.last_mask = self
+                .system_mask
+                .as_ref()
+                .filter(|mask| mask.on)
+                .and_then(|_| person_mask(&imf_sample, &self.device_format));
+
             // Calculate absolute capture timestamp.
             let capture_ts = if sample_time_100ns > 0 {
                 let sample_offset = Duration::from_nanos(sample_time_100ns as u64 * 100);
@@ -1205,6 +1360,11 @@ pub mod wmf {
             Ok((Cow::from(data_slice), capture_ts))
         }
 
+        /// rusty-teams patch: the person mask of the frame `raw_bytes` returned last.
+        pub fn take_person_mask(&mut self) -> Option<PersonMask> {
+            self.last_mask.take()
+        }
+
         pub fn stop_stream(&mut self) {
             self.stream_epoch = None;
             self.is_open.set(false);
@@ -1213,6 +1373,10 @@ pub mod wmf {
 
     impl Drop for MediaFoundationDevice {
         fn drop(&mut self) {
+            // rusty-teams patch: leave the camera as the user set it up.
+            if let Some(mask) = self.system_mask.as_mut().filter(|mask| mask.on) {
+                let _ = mask.set(false);
+            }
             // swallow errors
             unsafe {
                 if self
@@ -1220,18 +1384,6 @@ pub mod wmf {
                     .Flush(MEDIA_FOUNDATION_FIRST_VIDEO_STREAM)
                     .is_ok()
                 {}
-                // rusty-teams patch: releasing the reader shuts the camera down. As a plain field
-                // it was released only after `MFShutdown` and `CoUninitialize` below.
-                ManuallyDrop::drop(&mut self.source_reader);
-
-                // decrement refcnt
-                if CAMERA_REFCNT.load(Ordering::SeqCst) > 0 {
-                    CAMERA_REFCNT.store(CAMERA_REFCNT.load(Ordering::SeqCst) - 1, Ordering::SeqCst);
-                }
-                if CAMERA_REFCNT.load(Ordering::SeqCst) == 0 {
-                    #[allow(clippy::let_underscore_drop)]
-                    let _ = de_initialize_mf();
-                }
             }
         }
     }
@@ -1249,18 +1401,6 @@ pub mod wmf {
         KnownCameraControl,
     };
     use std::{borrow::Cow, time::Duration};
-
-    pub fn initialize_mf() -> Result<(), NokhwaError> {
-        Err(NokhwaError::NotImplementedError(
-            "Not on windows".to_string(),
-        ))
-    }
-
-    pub fn de_initialize_mf() -> Result<(), NokhwaError> {
-        Err(NokhwaError::NotImplementedError(
-            "Not on windows".to_string(),
-        ))
-    }
 
     pub fn query_msmf() -> Result<Vec<CameraInfo>, NokhwaError> {
         Err(NokhwaError::NotImplementedError(
@@ -1343,6 +1483,10 @@ pub mod wmf {
             Err(NokhwaError::NotImplementedError(
                 "Only on Windows".to_string(),
             ))
+        }
+
+        pub fn take_person_mask(&mut self) -> Option<nokhwa_core::buffer::PersonMask> {
+            None
         }
 
         pub fn stop_stream(&mut self) {}

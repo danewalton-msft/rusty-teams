@@ -1,10 +1,23 @@
 mod audio_switch;
 mod bots;
 mod commands;
+mod description_resend;
 mod escalation;
+mod followed_streams;
+#[cfg(test)]
+#[path = "tests/followed_streams_loopback.rs"]
+mod followed_streams_loopback;
 mod media_ticks;
 mod mic_start;
 mod peer_sdp;
+mod prepared;
+mod recovery;
+#[cfg(test)]
+#[path = "tests/recovery_drive.rs"]
+mod recovery_drive;
+#[cfg(test)]
+#[path = "tests/screen_loopback.rs"]
+mod screen_loopback;
 mod setup;
 mod share_carry;
 mod signaling_loop;
@@ -17,6 +30,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use self::description_resend::{
+    DescriptionRequests, DescriptionResend, Refusal, on_refusal, resend_refused_descriptions,
+};
+pub(crate) use self::prepared::JoinNow;
+pub use self::prepared::{Click, PreparedCall};
 use self::share_carry::{
     ShareCarry, carry_share_to_own_line, share_carry_failed, stop_carried_share,
 };
@@ -41,7 +59,9 @@ use crate::audio_io::{AudioMode, AudioSetup};
 use crate::background::{BackgroundChoice, BackgroundPicture};
 use crate::breakout::{self, RoomWatcher};
 use crate::callee_gate::{CalleeGate, EchoWatch, roster_has_callee};
-use crate::camera::{CameraDevice, list_cameras};
+use crate::camera::{
+    CAMERA_SETTLE, CAMERA_WATCH_PERIOD, CameraDevice, CameraHotplug, list_cameras,
+};
 use crate::candidates::{SdpKind, is_udp_relay, negotiated_setup, with_candidates};
 use crate::captions::{
     BotAction, CAPTIONS_DATA_ID, CaptionEntry, CaptionFlow, CaptionState, CaptionStep,
@@ -60,7 +80,7 @@ use crate::health::{
 };
 use crate::hold::{
     HoldState, INACTIVE, MediaLine, accepted_modalities, direction_of, is_hold, keep_media_running,
-    offer_modalities, offer_sends_video, rewrite_directions, stop_sending_on,
+    offer_modalities, offer_sends_video, reject_line, rewrite_directions, stop_sending_on,
 };
 use crate::meeting_options::{self, OptionWrite};
 use crate::mic_processing::MicSettings;
@@ -101,9 +121,10 @@ use crate::sdp::{
 };
 use crate::send_control::{BitrateGovernor, RequestFilter, parse_request};
 use crate::signaling::{
-    Answer, Attached, Callee, Conversation, Invitation, InviteTarget, LeaveReason, MeetingTarget,
-    NegotiationFailure, Participant, Signaling, TenantRouting, chat_thread_id,
-    ensure_echo_bot_thread, escalation_answer_body, one_to_one_thread, renegotiation_body,
+    Answer, Attached, Callee, Conversation, DescriptionsAnswer, Invitation, InviteTarget,
+    LeaveReason, MeetingTarget, NegotiationFailure, Participant, Signaling, TenantRouting,
+    chat_thread_id, ensure_echo_bot_thread, escalation_answer_body, one_to_one_thread,
+    renegotiation_body,
 };
 use crate::software_audio::{SoftwareAudio, SoftwareAudioPlan};
 use crate::state::{CallSignal, CallState};
@@ -128,7 +149,9 @@ use crate::whiteboard;
 const END_CALLBACK_WAIT: Duration = Duration::from_secs(4);
 const STATS_PERIOD: Duration = Duration::from_millis(200);
 const TICKS_PER_SECOND: u32 = 5;
-const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+const PASSIVE_RECONNECT: Duration = Duration::from_secs(10);
+const ICE_RECOVERY: Duration = Duration::from_secs(20);
+const RECONNECT_WINDOW: Duration = PASSIVE_RECONNECT.saturating_add(ICE_RECOVERY);
 const OUTGOING_TIMEOUT: Duration = Duration::from_secs(90);
 const BROKER_IDLE_WAIT: Duration = Duration::from_millis(500);
 const BROKER_RETRY_WAIT: Duration = Duration::from_secs(3);
@@ -155,6 +178,7 @@ const RELAY_SETTLE: Duration = Duration::from_millis(200);
 const GATHERING_POLL: Duration = Duration::from_millis(50);
 const NEXT_PEER_LIMIT: Duration = Duration::from_secs(40);
 const GLARE_RESEND_LIMIT: Duration = Duration::from_secs(3);
+const SHARE_STOP_RETRY_DELAY: Duration = Duration::from_secs(1);
 const GLARE_CODE: i64 = 491;
 const RETARGET_WAIT: Duration = Duration::from_secs(20);
 const CAMERA_STREAM: &str = "camera";
@@ -281,8 +305,11 @@ impl CallSpec {
         matches!(self, CallSpec::Meeting(_))
     }
 
+    /// A call that rings someone. `People` without callees is a group chat's own room: it
+    /// opens the room without inviting anyone, so there is no ringback and no unanswered
+    /// timeout, like a meeting.
     fn is_people(&self) -> bool {
-        matches!(self, CallSpec::People { .. })
+        matches!(self, CallSpec::People { callees, .. } if !callees.is_empty())
     }
 
     fn callee_count(&self) -> usize {
@@ -295,6 +322,7 @@ impl CallSpec {
 }
 
 pub(crate) struct IncomingCall {
+    pub callback_changes: tokio::sync::watch::Receiver<()>,
     pub accept: AcceptMode,
     pub notification: CallNotification,
     pub attached: Attached,
@@ -461,8 +489,13 @@ impl CallEngine {
             &mut control,
             &mut state,
             &mut report,
+            #[cfg(test)]
+            |_, _| {},
         )
         .await;
+        // Leaving can take seconds, and a call that failed early never used this camera.
+        control.running_camera = None;
+        control.clicked = None;
         let failure = match outcome {
             Ok(()) => None,
             Err(Error::Cancelled) => {
@@ -555,6 +588,14 @@ where
     }
 }
 
+/// Runs a step of the call on the heap. An unoptimized build otherwise keeps room for every step
+/// of `drive` on the stack at once, about 2 MB, all a thread has. `step` runs in a function of its
+/// own, because even building the future costs its whole size there.
+#[inline(never)]
+fn on_heap<F: Future>(step: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(step())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     inner: &Inner,
@@ -566,61 +607,165 @@ async fn drive(
     control: &mut CallControl,
     state: &mut CallState,
     report: &mut CallReport,
+    #[cfg(test)] mut before_tick: impl FnMut(&mut setup::DriveState, &CallState) + Send,
 ) -> Result<()> {
     let mut resolved = options.clone();
-    let mut session = setup::prepare(inner, &mut resolved, timeline, plan, live, control).await?;
+    // A cloned watch receiver retains unread changes, including message loss
+    // while ringing even when the callback address stayed the same.
+    let (mut endpoints, attached_links) = match &plan {
+        Plan::Incoming(incoming) => (
+            incoming.callback_changes.clone(),
+            Some(incoming.links.clone()),
+        ),
+        Plan::Outgoing(_) => (inner.callback_changes(), None),
+    };
+    let mut session =
+        on_heap(|| setup::prepare(inner, &mut resolved, timeline, plan, live, control)).await?;
+    let mut recovery = recovery::Recovery::default();
+    // Acceptance may already use a newer address than attach.
+    if attached_links.is_some_and(|links| links != session.links) {
+        recovery.reconnect(session.is_meeting);
+    }
+    let mut media_probe = recovery::MediaProbe::default();
+    let record_recovery = |detail: &'static str| {
+        timeline.record("callback recovery", detail);
+        inner.record_recovery(detail);
+    };
     let options = &resolved;
     loop {
+        #[cfg(test)]
+        before_tick(&mut session, state);
         mic_start::settle_microphone(&mut session, options, live, control, state, timeline);
-        match signaling_loop::promote_escalation(
-            &mut session,
-            inner,
-            options,
-            timeline,
-            recording,
-            live,
-            control,
-            state,
-            report,
-        )
+        match on_heap(|| {
+            signaling_loop::promote_escalation(
+                &mut session,
+                inner,
+                options,
+                timeline,
+                recording,
+                live,
+                control,
+                state,
+                report,
+            )
+        })
         .await?
         {
             setup::DriveStep::Stop => break,
             setup::DriveStep::Next => continue,
             setup::DriveStep::Stay => {}
         }
+        recovery.observe_leg(session.keep_alive_link.as_deref());
+        if session.meeting_hold.requested.is_some()
+            && session.remote_set
+            && session.same_peer.is_none()
+            && session.glare_resend.is_none()
+            && session.next.is_none()
+            && !session.restart_requested
+            && let setup::DriveStep::Stop = on_heap(|| {
+                commands::sync_meeting_hold(&mut session, options, live, control, timeline, state)
+            })
+            .await
+        {
+            break;
+        }
         let next_peer_deadline = session.next.as_ref().and_then(|pending| pending.deadline);
         let glare_at = session.glare_resend.as_ref().map(|resend| resend.at);
+        let share_stop_retry_at = session
+            .share_stop_dispatch_retry
+            .filter(|deadline| *deadline > Instant::now());
         let remote_set = session.remote_set;
         let echo_add_pending = session.echo_add_pending;
         let device_deadline = session.device_debounce.deadline();
         let reconnect_deadline = session.reconnect_deadline;
-        let restart_at = session.restart_at;
+        match (media_probe.interrupted(), reconnect_deadline.is_some()) {
+            (false, true) => record_recovery("media disconnected, checking signalling"),
+            (true, false) => record_recovery("media reconnected"),
+            _ => {}
+        }
+        media_probe.observe(
+            reconnect_deadline,
+            options.reconnect_window,
+            session.is_meeting,
+            session.restart_requested,
+            inner.probe_callback_socket(),
+        );
+        let retry_at = session.restart_at;
         let leave_at = session.leave_at;
         let same_peer_deadline = session.same_peer_deadline;
         let same_peer_grace_until = session.same_peer_grace_until;
         let outgoing_deadline = session.outgoing_deadline;
         let keep_alive_at = session.keep_alive_at;
         let share_carry_at = session.share_carry.deadline();
-        let restart_ready = session.restart_requested
+        let description_resend_at = session.description_resend.deadline();
+        let restart_at = media_probe.restart_at(
+            session.restart_requested,
+            session.restart_attempted,
+            Instant::now(),
+        );
+        let restart_ready = restart_at.is_some()
             && session.same_peer.is_none()
             && session.next.is_none()
-            && session.glare_resend.is_none()
-            && reconnect_deadline.is_some_and(|end| end > Instant::now());
+            && session.glare_resend.is_none();
         let wake = tokio::select! {
-            Some(callback) = session.callbacks.recv() => DriveWake::Callback(callback),
+            outcome = media_probe.complete() => {
+                record_recovery(match outcome {
+                    chatsvc::Confirmed::Alive => "media interruption: socket answered",
+                    chatsvc::Confirmed::Reconnected => "media interruption: socket reconnected",
+                    chatsvc::Confirmed::Unconfirmed => "media interruption: socket unconfirmed",
+                    chatsvc::Confirmed::Unsupported => "media interruption: socket check unavailable",
+                });
+                continue;
+            }
+            Some(callback) = session.callbacks.recv() => DriveWake::Callback(Incoming::Push(callback)),
+            Ok(()) = endpoints.changed() => {
+                recovery.reconnect(session.is_meeting);
+                continue;
+            }
+            result = recovery.next() => {
+                if endpoints.has_changed().unwrap_or(false) {
+                    recovery.reconnect(session.is_meeting);
+                    continue;
+                }
+                let Some(mut result) = result else {
+                    let links = inner.refresh_route(session.links.call_id());
+                    record_recovery(if links == session.links {
+                        "refreshing links, address unchanged"
+                    } else {
+                        "refreshing links, address changed"
+                    });
+                    session.links = links;
+                    recovery.start(&session.remote, &session.links, session.keep_alive_link.clone());
+                    continue;
+                };
+                if result.snapshot.as_ref().is_some_and(|body| {
+                    session.roster.stale_snapshot(body) || session.roster.outdated_lobby_view(body)
+                }) {
+                    result.snapshot = None;
+                }
+                let Some(snapshot) = recovery.finish(result, record_recovery) else { continue };
+                DriveWake::Callback(Incoming::Snapshot(snapshot))
+            }
             Some(result) = session.echo_add_rx.recv(), if echo_add_pending => DriveWake::EchoAdd(result),
+            Some(refusal) = session.description_refusals.recv() => DriveWake::DescriptionRefused(refusal),
             Some(event) = session.current.events.recv() => DriveWake::Peer(event),
             Some(event) = next_peer_event(&mut session.next) => DriveWake::NextPeer(event),
             command = control.recv() => DriveWake::Command(command),
+            _ = sleep_until(share_stop_retry_at.unwrap_or_else(far_future)), if share_stop_retry_at.is_some() => {
+                continue;
+            }
             opened = session.mic.opened() => DriveWake::MicrophoneOpened(opened),
             _ = session.stats_tick.tick(), if remote_set => DriveWake::Stats,
             Some(device_id) = session.device_changes.recv() => DriveWake::Device(device_id),
             _ = sleep_until(device_deadline.unwrap_or_else(far_future)), if device_deadline.is_some() => {
                 DriveWake::DeviceSettle
             }
-            _ = std::future::ready(()), if restart_ready => DriveWake::RestartIce,
-            _ = sleep_until(restart_at.unwrap_or_else(far_future)), if restart_at.is_some() => {
+            _ = async {
+                if let Some(at) = restart_at && at > Instant::now() {
+                    sleep_until(at).await;
+                }
+            }, if restart_ready => DriveWake::RestartIce,
+            _ = sleep_until(retry_at.unwrap_or_else(far_future)), if retry_at.is_some() => {
                 DriveWake::RestartDue
             }
             _ = sleep_until(reconnect_deadline.unwrap_or_else(far_future)), if reconnect_deadline.is_some() => {
@@ -646,81 +791,95 @@ async fn drive(
             _ = sleep_until(share_carry_at.unwrap_or_else(far_future)), if share_carry_at.is_some() => {
                 DriveWake::ShareCarry
             }
+            _ = sleep_until(description_resend_at.unwrap_or_else(far_future)), if description_resend_at.is_some() => {
+                DriveWake::DescriptionResend
+            }
         };
         let step = match wake {
             DriveWake::Callback(callback) => {
-                signaling_loop::on_callback(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                    callback,
-                )
+                on_heap(|| {
+                    signaling_loop::on_callback(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                        callback,
+                        &mut recovery,
+                    )
+                })
                 .await?
             }
             DriveWake::EchoAdd(result) => {
-                signaling_loop::on_echo_add(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                    result,
-                )
+                on_heap(|| {
+                    signaling_loop::on_echo_add(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                        result,
+                    )
+                })
                 .await?
             }
             DriveWake::Peer(event) => {
-                signaling_loop::on_peer_event(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                    event,
-                )
+                on_heap(|| {
+                    signaling_loop::on_peer_event(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                        event,
+                    )
+                })
                 .await?
             }
             DriveWake::NextPeer(event) => {
-                signaling_loop::on_next_peer(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                    event,
-                )
+                on_heap(|| {
+                    signaling_loop::on_next_peer(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                        event,
+                    )
+                })
                 .await?
             }
             DriveWake::Command(command) => {
-                commands::on_command(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                    command,
-                )
+                on_heap(|| {
+                    commands::on_command(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                        command,
+                    )
+                })
                 .await?
             }
             DriveWake::MicrophoneOpened(opened) => {
@@ -728,50 +887,79 @@ async fn drive(
                 setup::DriveStep::Stay
             }
             DriveWake::Stats => {
-                media_ticks::on_stats(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                on_heap(|| {
+                    media_ticks::on_stats(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::Device(device_id) => {
-                media_ticks::on_device(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                    device_id,
-                )
+                on_heap(|| {
+                    media_ticks::on_device(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                        device_id,
+                    )
+                })
                 .await?
             }
             DriveWake::DeviceSettle => {
-                media_ticks::on_device_settle(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                on_heap(|| {
+                    media_ticks::on_device_settle(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::RestartIce => {
-                media_ticks::restart_ice(&mut session, live, state, control, timeline).await
+                // The live peer can recover before its Connected event wins select!.
+                if session.current.connected() {
+                    signaling_loop::original_recovered(&mut session, timeline, control, state);
+                    continue;
+                }
+                // A reconnected endpoint may still be in the callback refresh debounce.
+                // The ICE answer must go to the new socket, not the previous one.
+                let links = inner.refresh_route(session.links.call_id());
+                if links != session.links {
+                    record_recovery("address changed before ICE restart");
+                    session.links = links;
+                }
+                on_heap(|| {
+                    media_ticks::restart_ice(
+                        &mut session,
+                        options,
+                        inner,
+                        live,
+                        state,
+                        control,
+                        timeline,
+                    )
+                })
+                .await
             }
             DriveWake::RestartDue => {
                 session.restart_at = None;
@@ -782,119 +970,136 @@ async fn drive(
                 setup::DriveStep::Stay
             }
             DriveWake::Reconnect => {
-                media_ticks::on_reconnect_timeout(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                record_recovery("media recovery timed out");
+                on_heap(|| {
+                    media_ticks::on_reconnect_timeout(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::Leave => {
-                media_ticks::on_leave(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                on_heap(|| {
+                    media_ticks::on_leave(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::NextPeerTimeout => {
-                media_ticks::on_next_peer_timeout(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                on_heap(|| {
+                    media_ticks::on_next_peer_timeout(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::Glare => {
-                media_ticks::on_glare(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                on_heap(|| {
+                    media_ticks::on_glare(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::SamePeerTimeout => {
-                media_ticks::on_same_peer_timeout(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                on_heap(|| {
+                    media_ticks::on_same_peer_timeout(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::SamePeerGrace => {
-                media_ticks::on_same_peer_grace(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                on_heap(|| {
+                    media_ticks::on_same_peer_grace(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::OutgoingTimeout => {
-                media_ticks::on_outgoing_timeout(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
+                on_heap(|| {
+                    media_ticks::on_outgoing_timeout(
+                        &mut session,
+                        inner,
+                        options,
+                        timeline,
+                        recording,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                })
                 .await?
             }
             DriveWake::KeepAlive => {
-                media_ticks::on_keep_alive(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
-                .await?
+                // Serialize the full notificationLinks body with endpoint repairs.
+                // Resolve the current route when the request actually starts.
+                session.keep_alive_at =
+                    Some(Instant::now() + keep_alive_period(session.keep_alive_seconds));
+                recovery.keep_alive();
+                setup::DriveStep::Stay
             }
             DriveWake::ShareCarry => {
                 carry_share_to_own_line(&mut session, options, live, control, timeline).await;
+                setup::DriveStep::Stay
+            }
+            DriveWake::DescriptionRefused(refusal) => {
+                on_refusal(&mut session, refusal, timeline);
+                setup::DriveStep::Stay
+            }
+            DriveWake::DescriptionResend => {
+                resend_refused_descriptions(&mut session, timeline);
                 setup::DriveStep::Stay
             }
         };
@@ -912,8 +1117,13 @@ async fn drive(
     Ok(())
 }
 
+enum Incoming {
+    Push(TrouterCallback),
+    Snapshot(serde_json::Value),
+}
+
 enum DriveWake {
-    Callback(TrouterCallback),
+    Callback(Incoming),
     EchoAdd(Result<()>),
     Peer(PeerEvent),
     NextPeer(PeerEvent),
@@ -933,6 +1143,8 @@ enum DriveWake {
     OutgoingTimeout,
     KeepAlive,
     ShareCarry,
+    DescriptionRefused(Refusal),
+    DescriptionResend,
 }
 
 fn far_future() -> Instant {
@@ -1309,6 +1521,7 @@ mod tests {
             &receiver,
             None,
             &signaled.sdp,
+            None,
             super::peer_sdp::AnswerVideo::Receive,
             None,
             None,
@@ -1663,6 +1876,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_conference_offer_uses_fresh_ice_and_keeps_the_muted_track() {
+        use libwebrtc::audio_source::native::NativeAudioSource;
+        use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+        let factory = devices::shared_factory();
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), SAMPLE_RATE, 1, 100);
+        let mic = factory.create_audio_track("microphone", source);
+        mic.set_enabled(false);
+        let mut peers = Vec::new();
+        let mut credentials = Vec::new();
+        for _ in 0..2 {
+            let peer = factory
+                .create_peer_connection(RtcConfiguration::default())
+                .unwrap();
+            let channel = open_data_channel(&peer, mpsc::unbounded_channel().0).unwrap();
+            let offer = create_offer(&peer, &factory, &mic, Layout::Conference, None)
+                .await
+                .unwrap();
+            assert!(offer.browser_offer.contains("m=application"));
+            let ufrag = offer
+                .signaled
+                .sdp
+                .lines()
+                .find(|line| line.starts_with("a=ice-ufrag:"))
+                .unwrap();
+            credentials.push(ufrag.to_owned());
+            peers.push((peer, channel));
+        }
+        assert_ne!(credentials[0], credentials[1]);
+        peers[0].0.close();
+        assert!(!mic.enabled());
+        assert_eq!(peers[1].0.signaling_state(), SignalingState::HaveLocalOffer);
+        peers[1].0.close();
+    }
+
+    #[tokio::test]
+    async fn the_opus_send_quality_of_an_incoming_call_stays_out_of_our_answer() {
+        let offer =
+            from_teams_offer(include_str!("../../tests/fixtures/teams_p2p_offer.sdp")).unwrap();
+        let opus = offer
+            .browser_sdp
+            .lines()
+            .find(|line| line.starts_with("a=fmtp:102 "))
+            .unwrap();
+        assert!(opus.contains("maxaveragebitrate=48000") && opus.contains("useinbandfec=1"));
+        assert!(opus.contains("maxplaybackrate=16000"), "Teams' own limit");
+
+        let peer = devices::shared_factory()
+            .create_peer_connection(RtcConfiguration::default())
+            .unwrap();
+        peer.set_remote_description(parse_sdp(&offer.browser_sdp, SdpType::Offer).unwrap())
+            .await
+            .unwrap();
+        let answer = peer.create_answer(AnswerOptions::default()).await.unwrap();
+        peer.close();
+        assert!(answer.to_string().contains(" opus/48000/2"));
+        assert!(!answer.to_string().contains("maxaveragebitrate"));
+    }
+
+    #[tokio::test]
     async fn ice_restart_rotates_credentials_on_established_media_legs() {
         use libwebrtc::audio_source::native::NativeAudioSource;
         use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
@@ -1963,6 +2235,21 @@ mod tests {
         assert!(meeting.is_meeting() && !meeting.is_people());
     }
 
+    #[test]
+    fn a_group_room_without_callees_rings_nobody() {
+        let room = CallSpec::People {
+            callees: Vec::new(),
+            thread_id: "19:t@thread.v2".into(),
+        };
+        assert!(!room.is_people());
+        assert_eq!(room.callee_count(), 0);
+        let InviteTarget::People { callees, thread_id } = room.target() else {
+            panic!("a room keeps the chat thread");
+        };
+        assert!(callees.is_empty());
+        assert_eq!(thread_id, "19:t@thread.v2");
+    }
+
     #[tokio::test]
     async fn a_camera_switch_that_fails_at_once_stops_the_camera_and_reports_it() {
         let (mut handle, control) = crate::control::call_channel();
@@ -2130,6 +2417,7 @@ mod tests {
         CameraDevice {
             key: key.into(),
             name: "Camera".into(),
+            dshow_alias: None,
         }
     }
 

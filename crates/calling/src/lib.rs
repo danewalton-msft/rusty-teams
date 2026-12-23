@@ -5,11 +5,15 @@ pub mod awake;
 pub mod background;
 pub mod band_meter;
 pub mod blur;
+pub(crate) mod blur_pool;
 pub mod breakout;
 pub mod call;
 pub mod callee_gate;
 pub mod camera;
 pub mod camera_default;
+pub(crate) mod camera_dshow;
+#[cfg(windows)]
+mod camera_dshow_windows;
 pub mod candidates;
 pub mod captions;
 pub mod capture;
@@ -19,6 +23,7 @@ pub mod data_channel;
 pub mod device_watch;
 pub mod devices;
 pub mod diagnostics;
+pub mod effect_metrics;
 pub mod effects;
 pub mod end;
 pub mod engine;
@@ -32,6 +37,8 @@ pub mod host_load;
 pub mod join;
 pub mod latest;
 pub mod level;
+#[cfg(target_os = "macos")]
+mod loopback_macos;
 #[cfg(windows)]
 mod loopback_windows;
 pub mod luma_effects;
@@ -65,6 +72,7 @@ pub mod relay;
 pub mod renegotiation;
 pub mod ring;
 pub mod roster;
+pub mod running_camera;
 pub mod screen;
 pub mod sdp;
 pub mod segmentation;
@@ -88,13 +96,15 @@ pub mod video_send;
 pub mod voice_bands;
 pub mod voice_high_pass;
 pub mod wav_dump;
+#[cfg(target_os = "linux")]
+pub mod wayland_dmabuf;
 pub mod whiteboard;
 pub(crate) mod win_timer;
 
 pub use audio_io::AudioMode;
 pub use background::{BackgroundCache, BackgroundChoice, BackgroundPicture, DefaultBackground};
 pub use breakout::BreakoutMove;
-pub use call::{AcceptMode, CallOptions, CallReport, CallSpec, run_test_call};
+pub use call::{AcceptMode, CallOptions, CallReport, CallSpec, Click, PreparedCall, run_test_call};
 pub use camera::{CameraCaptureStats, CameraDevice, camera_entries};
 pub use captions::{CaptionEntry, CaptionState, SPOKEN_LANGUAGES};
 pub use control::{
@@ -110,7 +120,7 @@ pub use health::{CallHealth, HealthSample, Limitation, NetworkLevel, TransportDe
 pub use hold::HoldState;
 pub use level::SpeakingDetector;
 pub use meeting_options::{MeetingOptions, OptionWrite};
-pub use mic_processing::{ApmConfig, DeviceTrackOptions, MicSettings, NoiseMode};
+pub use mic_processing::{ApmConfig, MicSettings, NoiseMode};
 pub use mute::MuteCommand;
 pub use organizer::{MeetingCapability, Modality, RecorderOption, modality_allowed};
 pub use push::Caller;
